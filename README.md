@@ -1,6 +1,6 @@
 # Watch Together
 
-Static page: host streams a local movie peer-to-peer (WebRTC via PeerJS) to one viewer. No backend.
+Static page: host streams a local movie peer-to-peer (WebRTC via PeerJS) to up to 3 viewers. No backend.
 
 ## Run locally
 ```bash

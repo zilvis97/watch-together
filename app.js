@@ -6,14 +6,26 @@
 const PEER_SERVER = {};
 const DEFAULT_ICE = [{ urls: 'stun:stun.l.google.com:19302' }];
 const ID_PREFIX = 'wt-';
-const TARGET_BITRATE = 6_000_000;
+const MAX_VIEWERS = 3;
+// Host sends one stream per viewer, so the per-viewer cap shrinks as viewers join
+// (1 → 6 Mbps, 2 → 4 Mbps each, 3 → 3 Mbps each) to keep total upload ≤ ~9 Mbps.
+const BITRATE_BY_COUNT = [6_000_000, 6_000_000, 4_000_000, 3_000_000];
 const TEST_SECONDS = 60;
 const STATS_MS = 2000;
 const PING_MS = 2000;
-const PEER_TIMEOUT_MS = 8000;
+const PEER_TIMEOUT_MS = 12000;
+const CONNECT_GRACE_MS = 10000; // don't cancel a connection attempt younger than this
 const RETRY_MS = 3000;
 const REACTIONS = ['😂', '😮', '❤️', '👏', '😱', '🔥', '😭', '👀'];
 const FFMPEG_HINT = 'ffmpeg -i in.mkv -c:v copy -c:a aac out.mp4';
+// Stable per-tab id so the host can tell "same viewer reconnecting" from "a new viewer"
+const CLIENT_ID = (() => {
+  try {
+    let id = sessionStorage.getItem('wt.client');
+    if (!id) { id = Math.random().toString(36).slice(2, 10); sessionStorage.setItem('wt.client', id); }
+    return id;
+  } catch { return Math.random().toString(36).slice(2, 10); }
+})();
 
 /* ================= Helpers ================= */
 const $ = (s) => document.querySelector(s);
@@ -28,7 +40,7 @@ const el = {
   nowPlaying: $('#nowPlaying'), fileInput: $('#fileInput'), fileInput2: $('#fileInput2'),
   testBtn: $('#testBtn'), testBtn2: $('#testBtn2'),
   micBtn: $('#micBtn'), micMuteBtn: $('#micMuteBtn'), peerMic: $('#peerMic'),
-  statsPanel: $('#statsPanel'), sType: $('#sType'), sRtt: $('#sRtt'), sRate: $('#sRate'),
+  statsPanel: $('#statsPanel'), sWho: $('#sWho'), sType: $('#sType'), sRtt: $('#sRtt'), sRate: $('#sRate'),
   sRes: $('#sRes'), sFps: $('#sFps'), sLoss: $('#sLoss'),
   chatLog: $('#chatLog'), chatForm: $('#chatForm'), chatInput: $('#chatInput'), reactBar: $('#reactBar'),
   settings: $('#settings'), settingsForm: $('#settingsForm'), turnUrls: $('#turnUrls'), turnUser: $('#turnUser'), turnCred: $('#turnCred'),
@@ -97,19 +109,19 @@ el.settings.addEventListener('close', () => {
 
 /* ================= State ================= */
 const S = {
-  role: null, code: null, peer: null, conn: null,
-  movieCall: null, videoSender: null,
-  voiceOut: null, voiceIn: null, micStream: null, voiceAudio: new Audio(),
+  role: null, code: null, peer: null,
+  // voice (both roles)
+  micStream: null, voiceOut: new Map(), voiceIn: new Map(), mics: new Map(),
   // host
+  viewers: new Map(), // clientId -> { id, num, name, conn, peerId, call, sender, seen, joinedAt, prev }
   ac: null, dest: null, localGain: null, capStream: null, videoTrack: null, canvasTrack: null,
   objectUrl: null, title: '', mode: 'idle', testEnd: 0, testTimer: null, osc: null, oscGain: null,
-  wakeLock: null, viewerSeen: 0,
+  wakeLock: null,
   // viewer
-  unlocked: false, hostState: null, retryTimer: null, lastPong: 0,
-  // stats
-  prev: null, statsTimer: null, pingTimer: null,
+  conn: null, movieCall: null, hostPeer: null, myName: '', roster: [],
+  unlocked: false, hostState: null, retryTimer: null, lastPong: 0, connStarted: 0, rejected: false, prev: null,
+  statsTimer: null, pingTimer: null,
 };
-S.voiceAudio.autoplay = true;
 
 /* ================= Boot ================= */
 function hostSupported() {
@@ -126,7 +138,7 @@ function boot() {
   });
 
   if (!window.isSecureContext) {
-    el.landingNote.textContent = 'This page must be opened over HTTPS or on localhost (camera, mic and streaming need a secure context).';
+    el.landingNote.textContent = 'This page must be opened over HTTPS or on localhost (mic and streaming need a secure context).';
   }
   if (typeof Peer === 'undefined') {
     el.landingNote.textContent = 'Could not load PeerJS from the CDN. Check your connection or ad blocker and reload.';
@@ -168,43 +180,70 @@ function setConn(text, state = '') {
 
 const shareLink = () => location.origin + location.pathname + '#room=' + S.code;
 
-/* ================= Data channel ================= */
-function send(msg) {
-  if (S.conn && S.conn.open) { try { S.conn.send(msg); } catch { /* ignore */ } }
+/* ================= Messaging ================= */
+function connSend(conn, msg) {
+  if (conn && conn.open) { try { conn.send(msg); } catch { /* ignore */ } }
 }
-
-function attachConn(conn) {
-  if (S.conn && S.conn !== conn) { try { S.conn.close(); } catch { /* ignore */ } }
-  S.conn = conn;
-  conn.on('data', (m) => onData(m, conn));
-  conn.on('close', () => { if (S.conn === conn) onConnLost(); });
-  conn.on('error', (e) => console.warn('data conn error', e));
-}
-
-function onData(m, conn) {
-  if (!m || typeof m !== 'object') return;
-  switch (m.t) {
-    case 'ping': conn.send({ t: 'pong', ts: m.ts }); S.viewerSeen = Date.now(); break;
-    case 'pong': S.lastPong = Date.now(); S.dataRtt = Date.now() - m.ts; break;
-    case 'chat': addChat(m.text, S.role === 'host' ? 'Viewer' : 'Host'); break;
-    case 'react': floatReaction(m.e); break;
-    case 'status': onHostStatus(m); break;
-    case 'mic': el.peerMic.textContent = "Friend's mic: " + (!m.on ? 'off' : m.muted ? 'muted' : 'on 🎙'); break;
-    case 'resend': if (S.role === 'host') callViewer(conn.peer); break;
+// Viewer: to host. Host: to every viewer (optionally skipping one).
+function send(msg, except) {
+  if (S.role === 'host') {
+    for (const v of S.viewers.values()) if (v !== except) connSend(v.conn, msg);
+  } else {
+    connSend(S.conn, msg);
   }
 }
+const openViewers = () => [...S.viewers.values()].filter((v) => v.conn && v.conn.open);
 
-function onConnLost() {
-  addSys(S.role === 'host' ? 'Viewer disconnected' : 'Connection to host lost, reconnecting…');
-  el.peerMic.textContent = "Friend's mic: off";
-  if (S.role === 'host') {
-    setConn('Waiting for viewer…', 'warn');
-    closeMovieCall();
-    releaseWake();
-  } else {
-    setConn('Reconnecting…', 'warn');
-    showStatus('Reconnecting to host…');
-    scheduleRetry();
+function onData(m, conn, v) {
+  if (!m || typeof m !== 'object') return;
+  const host = S.role === 'host';
+  switch (m.t) {
+    case 'ping':
+      connSend(conn, { t: 'pong', ts: m.ts });
+      if (v) v.seen = Date.now();
+      break;
+    case 'pong': S.lastPong = Date.now(); S.dataRtt = Date.now() - m.ts; break;
+    case 'chat': {
+      const text = String(m.text || '').slice(0, 500);
+      if (host) { addChat(text, v.name); send({ t: 'chat', text, from: v.name }, v); }
+      else addChat(text, m.from || 'Host');
+      break;
+    }
+    case 'react':
+      floatReaction(m.e);
+      if (host) send({ t: 'react', e: m.e }, v);
+      break;
+    case 'mic':
+      if (host) {
+        S.mics.set(v.name, { on: !!m.on, muted: !!m.muted });
+        send({ t: 'mic', from: v.name, on: !!m.on, muted: !!m.muted }, v);
+      } else if (m.from && m.from !== S.myName) {
+        S.mics.set(m.from, { on: !!m.on, muted: !!m.muted });
+      }
+      renderMics();
+      break;
+    case 'resend': if (host) callViewer(v); break;
+    // viewer-only messages
+    case 'status': onHostStatus(m); break;
+    case 'welcome':
+      S.myName = m.name;
+      addSys(`You joined as ${m.name}`);
+      break;
+    case 'roster':
+      if (!host) {
+        S.roster = Array.isArray(m.list) ? m.list : [];
+        for (const name of [...S.mics.keys()]) {
+          if (name !== 'Host' && !S.roster.some((r) => r.name === name)) S.mics.delete(name);
+        }
+        renderMics();
+        syncVoice();
+      }
+      break;
+    case 'joined': if (!host && m.name !== S.myName) addSys(`${m.name} joined`); break;
+    case 'left':
+      if (!host) { addSys(`${m.name} left`); S.mics.delete(m.name); renderMics(); closeVoiceWith(m.peer); }
+      break;
+    case 'full': if (!host) onRoomFull(); break;
   }
 }
 
@@ -228,8 +267,9 @@ el.chatForm.onsubmit = (e) => {
   e.preventDefault();
   const text = el.chatInput.value.trim().slice(0, 500);
   if (!text) return;
-  if (!(S.conn && S.conn.open)) { toast('Not connected yet', 'warn'); return; }
-  send({ t: 'chat', text });
+  const connected = S.role === 'host' ? openViewers().length > 0 : S.conn && S.conn.open;
+  if (!connected) { toast(S.role === 'host' ? 'No viewers yet' : 'Not connected yet', 'warn'); return; }
+  send(S.role === 'host' ? { t: 'chat', text, from: 'Host' } : { t: 'chat', text });
   addChat(text, 'You', true);
   el.chatInput.value = '';
 };
@@ -242,7 +282,7 @@ function floatReaction(e) {
   setTimeout(() => f.remove(), 3000);
 }
 
-/* ================= Status overlay ================= */
+/* ================= Overlays ================= */
 function showStatus(text) {
   if (!text) { el.status.classList.add('hidden'); return; }
   el.status.innerHTML = '';
@@ -256,11 +296,11 @@ function showMsg(title, html) {
   el.msg.innerHTML = `<div><h4></h4><div class="body"></div><p class="row end"><button class="btn">OK</button></p></div>`;
   el.msg.querySelector('h4').textContent = title;
   el.msg.querySelector('.body').innerHTML = html;
-  el.msg.querySelector('button').onclick = () => el.msg.classList.add('hidden');
+  el.msg.querySelector('.row.end button').onclick = () => el.msg.classList.add('hidden');
   el.msg.classList.remove('hidden');
 }
 
-/* ================= Voice chat ================= */
+/* ================= Voice chat (mesh: everyone with a mic calls everyone else) ================= */
 el.micBtn.onclick = async () => {
   if (S.micStream) { stopMic(); return; }
   try {
@@ -273,8 +313,9 @@ el.micBtn.onclick = async () => {
   el.micBtn.classList.add('on');
   el.micMuteBtn.classList.remove('hidden');
   el.micMuteBtn.textContent = 'Mute';
+  el.micMuteBtn.classList.remove('on');
   toast('Mic on. Use headphones so the movie audio doesn’t echo back.', 'warn');
-  callVoice();
+  syncVoice();
   sendMicState();
 };
 el.micMuteBtn.onclick = () => {
@@ -288,35 +329,77 @@ el.micMuteBtn.onclick = () => {
 function stopMic() {
   S.micStream?.getTracks().forEach((t) => t.stop());
   S.micStream = null;
-  S.voiceOut?.close(); S.voiceOut = null;
+  syncVoice();
   el.micBtn.textContent = '🎙 Turn on mic';
   el.micBtn.classList.remove('on');
   el.micMuteBtn.classList.add('hidden');
   sendMicState();
 }
-function sendMicState() {
+function micState() {
   const tr = S.micStream?.getAudioTracks()[0];
-  send({ t: 'mic', on: !!S.micStream, muted: tr ? !tr.enabled : false });
+  return { on: !!S.micStream, muted: tr ? !tr.enabled : false };
 }
-function callVoice() {
-  if (!S.micStream || !S.conn || !S.conn.open) return;
-  S.voiceOut?.close();
-  S.voiceOut = S.peer.call(S.conn.peer, S.micStream, { metadata: { kind: 'voice' } });
+function sendMicState() {
+  send(S.role === 'host' ? { t: 'mic', from: 'Host', ...micState() } : { t: 'mic', ...micState() });
+}
+function renderMics() {
+  const on = [...S.mics.entries()].filter(([, s]) => s.on);
+  el.peerMic.textContent = on.length
+    ? 'Mics on: ' + on.map(([n, s]) => n + (s.muted ? ' (muted)' : ' 🎙')).join(', ')
+    : 'Nobody else has a mic on';
+}
+
+function voiceTargets() {
+  if (!S.peer || !S.peer.id) return [];
+  if (S.role === 'host') return openViewers().map((v) => v.peerId);
+  if (!(S.conn && S.conn.open)) return [];
+  return [S.hostPeer, ...S.roster.map((r) => r.peer).filter((p) => p !== S.peer.id)];
+}
+// Make outgoing voice calls match the current mic state and participant list.
+function syncVoice() {
+  const targets = new Set(S.micStream ? voiceTargets() : []);
+  for (const [p, c] of S.voiceOut) {
+    if (!targets.has(p)) { S.voiceOut.delete(p); try { c.close(); } catch { /* ignore */ } }
+  }
+  for (const p of targets) {
+    if (S.voiceOut.has(p)) continue;
+    const c = S.peer.call(p, S.micStream, { metadata: { kind: 'voice' } });
+    if (!c) continue;
+    S.voiceOut.set(p, c);
+    c.on('close', () => { if (S.voiceOut.get(p) === c) S.voiceOut.delete(p); });
+    c.on('error', () => { if (S.voiceOut.get(p) === c) S.voiceOut.delete(p); });
+  }
+}
+function closeVoiceWith(peerId) {
+  const out = S.voiceOut.get(peerId);
+  if (out) { S.voiceOut.delete(peerId); try { out.close(); } catch { /* ignore */ } }
+  const inc = S.voiceIn.get(peerId);
+  if (inc) { S.voiceIn.delete(peerId); try { inc.call.close(); } catch { /* ignore */ } inc.audio.srcObject = null; }
+}
+function closeAllVoice() {
+  for (const p of new Set([...S.voiceOut.keys(), ...S.voiceIn.keys()])) closeVoiceWith(p);
+}
+function playVoices() {
+  for (const { audio } of S.voiceIn.values()) audio.play().catch(() => {});
 }
 
 function handleIncomingCall(call) {
   const kind = call.metadata && call.metadata.kind;
   if (kind === 'voice') {
-    S.voiceIn?.close();
-    S.voiceIn = call;
+    const old = S.voiceIn.get(call.peer);
+    if (old) { try { old.call.close(); } catch { /* ignore */ } }
+    const audio = old ? old.audio : new Audio();
+    audio.autoplay = true;
+    S.voiceIn.set(call.peer, { call, audio });
     call.answer();
     call.on('stream', (s) => {
-      S.voiceAudio.srcObject = s;
-      if (S.role === 'host' || S.unlocked) S.voiceAudio.play().catch(() => {});
+      audio.srcObject = s;
+      if (S.role === 'host' || S.unlocked) audio.play().catch(() => {});
     });
+    call.on('close', () => { const cur = S.voiceIn.get(call.peer); if (cur && cur.call === call) S.voiceIn.delete(call.peer); });
     return;
   }
-  if (S.role === 'viewer' && kind === 'movie') {
+  if (S.role === 'viewer' && kind === 'movie' && call.peer === S.hostPeer) {
     closeMovieCall();
     S.movieCall = call;
     call.answer();
@@ -333,55 +416,36 @@ function handleIncomingCall(call) {
 }
 
 /* ================= WebRTC call monitoring ================= */
-function watchPc(call) {
+function watchPc(call, v) {
   const pc = call.peerConnection;
   if (!pc) return;
-  const onState = () => {
+  pc.addEventListener('iceconnectionstatechange', () => {
     const st = pc.iceConnectionState;
     if (st === 'connected' || st === 'completed') {
-      if (S.role === 'host') tuneSender(pc);
-      setConn(S.role === 'host' ? 'Streaming to viewer' : 'Connected to host', 'good');
+      if (v) { tuneSender(v); updateHostConn(); }
+      else setConn('Connected to host', 'good');
     } else if (st === 'failed') {
-      setConn('Connection failed', 'bad');
-      showMsg('Couldn’t connect',
-        '<p>A direct peer-to-peer connection between your networks failed. This usually means one side is behind a strict NAT or firewall.</p>' +
-        '<p>Fix: sign up for a free TURN relay, then open <b>⚙︎ Settings</b> on <b>both</b> sides, paste the TURN URLs and credentials, and reload.</p>');
-      if (S.role === 'viewer') send({ t: 'resend' });
+      if (v) {
+        toast(`${v.name} couldn’t connect directly. If it keeps failing, both of you need TURN settings (⚙︎).`, 'error', 9000);
+        updateHostConn();
+      } else {
+        setConn('Connection failed', 'bad');
+        showMsg('Couldn’t connect',
+          '<p>A direct peer-to-peer connection between your networks failed. This usually means one side is behind a strict NAT or firewall.</p>' +
+          '<p>Fix: sign up for a free TURN relay, then open <b>⚙︎ Settings</b> on <b>both</b> sides, paste the TURN URLs and credentials, and reload.</p>');
+        send({ t: 'resend' });
+      }
     } else if (st === 'disconnected') {
-      setConn('Connection unstable…', 'warn');
+      if (!v) setConn('Connection unstable…', 'warn');
     }
-  };
-  pc.addEventListener('iceconnectionstatechange', onState);
-}
-
-async function tuneSender(pc) {
-  const sender = pc.getSenders().find((s) => s.track && s.track.kind === 'video');
-  if (!sender) return;
-  S.videoSender = sender;
-  try {
-    const p = sender.getParameters();
-    if (!p.encodings || !p.encodings.length) p.encodings = [{}];
-    p.encodings[0].maxBitrate = TARGET_BITRATE;
-    p.degradationPreference = 'maintain-framerate';
-    await sender.setParameters(p);
-  } catch (e) {
-    console.warn('setParameters failed', e);
-  }
-}
-
-function closeMovieCall() {
-  if (S.movieCall) { try { S.movieCall.close(); } catch { /* ignore */ } }
-  S.movieCall = null;
-  S.videoSender = null;
-  S.prev = null;
+  });
 }
 
 /* ================= Stats & quality badge ================= */
-async function collectStats() {
-  const pc = S.movieCall && S.movieCall.peerConnection;
-  if (!pc || pc.connectionState === 'closed') { renderStats(null); return; }
+async function readStats(pc, holder) {
+  if (!pc || pc.connectionState === 'closed') return null;
   let rep;
-  try { rep = await pc.getStats(); } catch { return; }
+  try { rep = await pc.getStats(); } catch { return null; }
   const byId = new Map();
   rep.forEach((r) => byId.set(r.id, r));
   let pair = null, out = null, inb = null, remIn = null;
@@ -402,13 +466,13 @@ async function collectStats() {
     if (pair.currentRoundTripTime != null) s.rtt = pair.currentRoundTripTime * 1000;
   }
   if (s.rtt == null && remIn && remIn.roundTripTime != null) s.rtt = remIn.roundTripTime * 1000;
-  if (s.rtt == null && S.dataRtt) s.rtt = S.dataRtt;
+  if (s.rtt == null && S.role === 'viewer' && S.dataRtt) s.rtt = S.dataRtt;
 
   const rtp = S.role === 'host' ? out : inb;
   if (rtp) {
     s.w = rtp.frameWidth; s.h = rtp.frameHeight; s.fps = rtp.framesPerSecond;
     const bytes = S.role === 'host' ? rtp.bytesSent : rtp.bytesReceived;
-    const prev = S.prev;
+    const prev = holder.prev;
     if (prev && prev.bytes != null && now > prev.t) s.kbps = ((bytes - prev.bytes) * 8) / (now - prev.t);
     if (S.role === 'viewer') {
       const lost = rtp.packetsLost || 0, recv = rtp.packetsReceived || 0;
@@ -416,14 +480,44 @@ async function collectStats() {
         const dl = lost - prev.lost, dr = recv - prev.recv;
         s.loss = dl + dr > 0 ? (100 * Math.max(0, dl)) / (dl + dr) : 0;
       }
-      S.prev = { t: now, bytes, lost, recv };
+      holder.prev = { t: now, bytes, lost, recv };
     } else {
       if (remIn && remIn.fractionLost != null) s.loss = remIn.fractionLost * 100;
-      S.prev = { t: now, bytes };
+      holder.prev = { t: now, bytes };
     }
   }
-  renderStats(s);
+  return s;
 }
+
+async function collectStats() {
+  if (S.role === 'viewer') {
+    const s = await readStats(S.movieCall && S.movieCall.peerConnection, S);
+    renderStats(s, s ? statsLine(s) : 'No stream yet');
+    return;
+  }
+  const rows = [];
+  for (const v of openViewers()) {
+    const s = await readStats(v.call && v.call.peerConnection, v);
+    if (s) rows.push({ v, s, q: quality(s) });
+  }
+  if (!rows.length) { renderStats(null, 'No viewers yet'); return; }
+  const rank = { poor: 3, ok: 2, good: 1 };
+  rows.sort((a, b) => (rank[b.q] || 0) - (rank[a.q] || 0));
+  const worst = rows[0];
+  const label = rows.length > 1 ? `${worst.v.name} (weakest)` : worst.v.name;
+  const tip = rows.map((r) => `${r.v.name}: ${statsLine(r.s)}`).join('\n');
+  renderStats(worst.s, tip, label);
+}
+
+function statsLine(s) {
+  const q = quality(s);
+  return [q ? { good: 'Good', ok: 'OK', poor: 'Poor' }[q] : '—',
+    s.relay != null ? (s.relay ? 'Relay' : 'Direct') : null,
+    s.rtt != null ? Math.round(s.rtt) + ' ms' : null,
+    s.kbps != null ? fmtRate(s.kbps) : null,
+    s.loss != null ? s.loss.toFixed(1) + '% loss' : null].filter(Boolean).join(' · ');
+}
+const fmtRate = (kbps) => (kbps >= 1000 ? (kbps / 1000).toFixed(1) + ' Mbps' : Math.round(kbps) + ' kbps');
 
 function quality(s) {
   if (!s || s.rtt == null) return null;
@@ -434,22 +528,19 @@ function quality(s) {
   return 'good';
 }
 
-function renderStats(s) {
+function renderStats(s, tip, who) {
   const dash = '—';
+  el.sWho.textContent = who || dash;
   el.sType.textContent = s && s.relay != null ? (s.relay ? 'Relay (TURN)' : 'Direct') : dash;
   el.sRtt.textContent = s && s.rtt != null ? Math.round(s.rtt) + ' ms' : dash;
-  el.sRate.textContent = s && s.kbps != null ? (s.kbps >= 1000 ? (s.kbps / 1000).toFixed(1) + ' Mbps' : Math.round(s.kbps) + ' kbps') : dash;
+  el.sRate.textContent = s && s.kbps != null ? fmtRate(s.kbps) : dash;
   el.sRes.textContent = s && s.w ? `${s.w}×${s.h}` : dash;
   el.sFps.textContent = s && s.fps != null ? Math.round(s.fps) : dash;
   el.sLoss.textContent = s && s.loss != null ? s.loss.toFixed(1) + ' %' : dash;
-
   const q = quality(s);
   el.badge.className = 'badge ' + (q || 'none');
   el.badge.textContent = q ? { good: 'Good', ok: 'OK', poor: 'Poor' }[q] : '—';
-  el.badge.title = s
-    ? ['Type', 'Round trip', 'Bitrate', 'Resolution', 'FPS', 'Packet loss']
-        .map((k, i) => `${k}: ${[el.sType, el.sRtt, el.sRate, el.sRes, el.sFps, el.sLoss][i].textContent}`).join('\n')
-    : 'No stream yet';
+  el.badge.title = tip || 'No stream yet';
 }
 el.badge.onclick = () => { el.statsPanel.open = !el.statsPanel.open; };
 
@@ -493,7 +584,7 @@ function startHost(code) {
   history.replaceState(null, '', '#host=' + code);
   if (!hostSupported()) {
     showMsg('Browser not supported for hosting',
-      '<p>Hosting needs Chrome, Edge or Firefox on a laptop. Safari can’t capture video from a player.</p><p>The viewer can use any modern browser.</p>');
+      '<p>Hosting needs Chrome, Edge or Firefox on a laptop. Safari can’t capture video from a player.</p><p>Viewers can use any modern browser.</p>');
   }
   if (!window.isSecureContext) toast('Not a secure context: open via HTTPS or localhost.', 'error', 10000);
   initAudio();
@@ -502,34 +593,25 @@ function startHost(code) {
   openHostPeer();
   bindHostUi();
   checkBattery();
+  renderMics();
   S.pingTimer = setInterval(() => {
     sendStatus();
-    if (S.conn && S.conn.open && S.viewerSeen && Date.now() - S.viewerSeen > PEER_TIMEOUT_MS * 1.5) {
-      setConn('Viewer not responding…', 'warn');
+    const now = Date.now();
+    for (const v of [...S.viewers.values()]) {
+      const stale = v.conn && v.conn.open ? now - v.seen > PEER_TIMEOUT_MS * 1.5 : now - v.joinedAt > CONNECT_GRACE_MS * 3;
+      if (stale) removeViewer(v, 'timed out');
     }
   }, PING_MS);
   S.statsTimer = setInterval(collectStats, STATS_MS);
-  addSys('Room created. Copy the link and send it to your friend.');
+  addSys(`Room created. Share the link with up to ${MAX_VIEWERS} friends.`);
 }
 
 function openHostPeer() {
   const peer = makePeer(ID_PREFIX + S.code);
   S.peer = peer;
   setConn('Connecting to signaling…', 'warn');
-  peer.on('open', () => setConn('Waiting for viewer…', 'warn'));
-  peer.on('connection', (conn) => {
-    attachConn(conn);
-    conn.on('open', () => {
-      S.viewerSeen = Date.now();
-      setConn('Viewer connected', 'good');
-      addSys('Viewer joined');
-      toast('Your friend joined 🎉', 'good');
-      callViewer(conn.peer);
-      sendStatus();
-      sendMicState();
-      callVoice();
-    });
-  });
+  peer.on('open', updateHostConn);
+  peer.on('connection', onViewerConnection);
   peer.on('call', handleIncomingCall);
   peer.on('disconnected', () => {
     if (peer.destroyed) return;
@@ -549,6 +631,98 @@ function openHostPeer() {
       peerErrorToast(e);
     }
   });
+}
+
+function viewerAlive(v) {
+  if (!v.conn) return false;
+  if (v.conn.open) return Date.now() - v.seen < PEER_TIMEOUT_MS;
+  return Date.now() - v.joinedAt < CONNECT_GRACE_MS; // still connecting
+}
+function freeNum() {
+  const used = new Set([...S.viewers.values()].map((v) => v.num));
+  for (let i = 1; ; i++) if (!used.has(i)) return i;
+}
+
+function onViewerConnection(conn) {
+  const clientId = (conn.metadata && conn.metadata.clientId) || conn.peer;
+  let v = S.viewers.get(clientId);
+  // Free slots held by viewers that are gone
+  for (const o of [...S.viewers.values()]) if (o !== v && !viewerAlive(o)) removeViewer(o, 'timed out');
+  if (!v && S.viewers.size >= MAX_VIEWERS) {
+    console.info('room full, rejecting', conn.peer);
+    conn.on('open', () => { conn.send({ t: 'full', max: MAX_VIEWERS }); setTimeout(() => conn.close(), 1000); });
+    return;
+  }
+  const isNew = !v;
+  if (!v) {
+    const num = freeNum();
+    v = { id: clientId, num, name: `Viewer ${num}`, prev: null };
+    S.viewers.set(clientId, v);
+  } else {
+    // Same viewer reconnecting: drop its old connection quietly
+    const old = v.conn;
+    v.conn = null;
+    if (old) { try { old.close(); } catch { /* ignore */ } }
+    if (v.peerId && v.peerId !== conn.peer) closeVoiceWith(v.peerId);
+  }
+  v.conn = conn;
+  v.peerId = conn.peer;
+  v.joinedAt = Date.now();
+  v.seen = Date.now();
+  conn.on('data', (m) => onData(m, conn, v));
+  conn.on('close', () => { if (v.conn === conn) removeViewer(v, 'left'); });
+  conn.on('error', (e) => console.warn('data conn error', v.name, e));
+  conn.on('open', () => {
+    v.seen = Date.now();
+    connSend(conn, { t: 'welcome', name: v.name });
+    if (isNew) {
+      addSys(`${v.name} joined`);
+      toast(`${v.name} joined 🎉`, 'good');
+      send({ t: 'joined', name: v.name }, v);
+    } else {
+      addSys(`${v.name} reconnected`);
+    }
+    callViewer(v);
+    sendStatus();
+    // Bring the newcomer up to date on who has a mic on
+    connSend(conn, { t: 'mic', from: 'Host', ...micState() });
+    for (const [name, st] of S.mics) if (name !== v.name) connSend(conn, { t: 'mic', from: name, ...st });
+    sendRoster();
+    syncVoice();
+    retuneAll();
+    updateHostConn();
+    if (openViewers().length >= 2) {
+      toast(`You’re sending ${openViewers().length} separate streams. Plan on ~${(openViewers().length * BITRATE_BY_COUNT[openViewers().length] / 1e6).toFixed(0)} Mbps upload.`, 'warn', 7000);
+    }
+  });
+}
+
+function removeViewer(v, reason) {
+  if (S.viewers.get(v.id) !== v) return;
+  S.viewers.delete(v.id);
+  const conn = v.conn;
+  v.conn = null;
+  if (conn) { try { conn.close(); } catch { /* ignore */ } }
+  if (v.call) { try { v.call.close(); } catch { /* ignore */ } v.call = null; }
+  if (v.peerId) closeVoiceWith(v.peerId);
+  S.mics.delete(v.name);
+  renderMics();
+  addSys(`${v.name} ${reason}`);
+  send({ t: 'left', name: v.name, peer: v.peerId });
+  sendRoster();
+  retuneAll();
+  updateHostConn();
+}
+
+function sendRoster() {
+  send({ t: 'roster', list: openViewers().map((v) => ({ peer: v.peerId, name: v.name })) });
+}
+
+function updateHostConn() {
+  if (!S.peer || !S.peer.open) return;
+  const n = openViewers().length;
+  if (!n) setConn('Waiting for viewers…', 'warn');
+  else setConn(`${n}/${MAX_VIEWERS} viewer${n > 1 ? 's' : ''} connected`, 'good');
 }
 
 function peerErrorToast(e) {
@@ -635,7 +809,7 @@ function seekBy(d) {
   el.player.currentTime = Math.max(0, Math.min(el.player.duration, el.player.currentTime + d));
 }
 
-/* ----- Audio graph: host local volume independent of what the viewer hears ----- */
+/* ----- Audio graph: host local volume independent of what viewers hear ----- */
 function initAudio() {
   if (S.ac) { resumeAudio(); return; }
   const AC = window.AudioContext || window.webkitAudioContext;
@@ -643,7 +817,7 @@ function initAudio() {
   const src = ac.createMediaElementSource(el.player);
   const dest = ac.createMediaStreamDestination();
   const local = ac.createGain();
-  src.connect(dest);           // full volume to viewer
+  src.connect(dest);           // full volume to viewers
   src.connect(local);          // host's own volume
   local.connect(ac.destination);
   S.ac = ac; S.dest = dest; S.localGain = local;
@@ -655,7 +829,7 @@ function resumeAudio() {
 }
 document.addEventListener('pointerdown', resumeAudio);
 
-/* ----- Outgoing stream ----- */
+/* ----- Outgoing streams (one call per viewer, same tracks) ----- */
 function outgoingStream() {
   const tracks = [S.videoTrack || S.canvasTrack];
   const a = S.dest && S.dest.stream.getAudioTracks()[0];
@@ -665,30 +839,56 @@ function outgoingStream() {
 
 function setVideoTrack(track) {
   if (!track) return;
-  try { track.contentHint = S.mode === 'test' ? 'motion' : S.mode === 'movie' ? 'motion' : 'detail'; } catch { /* ignore */ }
+  try { track.contentHint = S.mode === 'idle' ? 'detail' : 'motion'; } catch { /* ignore */ }
   S.videoTrack = track;
-  const pc = S.movieCall && S.movieCall.peerConnection;
-  if (!pc) return;
-  const sender = S.videoSender || pc.getSenders().find((s) => (s.track && s.track.kind === 'video') || (!s.track && s.dtmf == null));
-  if (sender) {
+  for (const v of S.viewers.values()) {
+    if (!v.call || !v.call.peerConnection) continue;
+    const sender = v.sender || v.call.peerConnection.getSenders().find((s) => s.track && s.track.kind === 'video');
+    if (!sender) continue;
     sender.replaceTrack(track).catch((e) => {
-      console.warn('replaceTrack failed, re-calling', e);
-      if (S.conn && S.conn.open) callViewer(S.conn.peer);
+      console.warn('replaceTrack failed, re-calling', v.name, e);
+      callViewer(v);
     });
   }
 }
 
-function callViewer(viewerId) {
-  closeMovieCall();
+function callViewer(v) {
+  if (!v || !v.conn || !v.conn.open) return;
+  if (v.call) { try { v.call.close(); } catch { /* ignore */ } }
   resumeAudio();
-  const call = S.peer.call(viewerId, outgoingStream(), { metadata: { kind: 'movie' } });
+  const call = S.peer.call(v.peerId, outgoingStream(), { metadata: { kind: 'movie' } });
   if (!call) return;
-  S.movieCall = call;
+  v.call = call;
+  v.prev = null;
   const pc = call.peerConnection;
-  S.videoSender = pc && pc.getSenders().find((s) => s.track && s.track.kind === 'video');
-  watchPc(call);
-  call.on('close', () => { if (S.movieCall === call) { S.movieCall = null; S.videoSender = null; } });
-  call.on('error', (e) => console.warn('movie call error', e));
+  v.sender = pc && pc.getSenders().find((s) => s.track && s.track.kind === 'video');
+  watchPc(call, v);
+  call.on('close', () => { if (v.call === call) { v.call = null; v.sender = null; } });
+  call.on('error', (e) => console.warn('movie call error', v.name, e));
+}
+
+async function tuneSender(v) {
+  const pc = v.call && v.call.peerConnection;
+  if (!pc) return;
+  const sender = pc.getSenders().find((s) => s.track && s.track.kind === 'video');
+  if (!sender) return;
+  v.sender = sender;
+  const n = Math.max(1, Math.min(MAX_VIEWERS, openViewers().length));
+  try {
+    const p = sender.getParameters();
+    if (!p.encodings || !p.encodings.length) p.encodings = [{}];
+    p.encodings[0].maxBitrate = BITRATE_BY_COUNT[n];
+    p.degradationPreference = 'maintain-framerate';
+    await sender.setParameters(p);
+  } catch (e) {
+    console.warn('setParameters failed', e);
+  }
+}
+function retuneAll() {
+  for (const v of openViewers()) {
+    const st = v.call && v.call.peerConnection && v.call.peerConnection.iceConnectionState;
+    if (st === 'connected' || st === 'completed') tuneSender(v);
+  }
 }
 
 /* ----- Canvas: idle card + connection test pattern ----- */
@@ -705,10 +905,8 @@ function initCanvas() {
       const bars = ['#fff', '#ff0', '#0ff', '#0f0', '#f0f', '#f00', '#00f', '#111'];
       bars.forEach((col, i) => { ctx.fillStyle = col; ctx.fillRect((i * W) / 8, 0, W / 8 + 1, H * 0.6); });
       ctx.fillStyle = '#111'; ctx.fillRect(0, H * 0.6, W, H * 0.4);
-      // moving block for motion / smoothness
       const x = ((t * 400) % (W + 200)) - 200;
       ctx.fillStyle = '#7c6cff'; ctx.fillRect(x, H * 0.62, 200, 90);
-      // beep flash: on the first 150ms of every second
       const flash = (t % 1) < 0.15;
       ctx.fillStyle = flash ? '#3ecf8e' : '#222';
       ctx.beginPath(); ctx.arc(W - 120, H * 0.8, 50, 0, Math.PI * 2); ctx.fill();
@@ -756,16 +954,20 @@ function startTest() {
   el.statsPanel.open = true;
   S.testTimer = setTimeout(stopTest, TEST_SECONDS * 1000);
   sendStatus(); updateWake();
-  if (!(S.conn && S.conn.open)) toast('Test running. Stats appear once your friend joins.', 'warn');
+  if (!openViewers().length) toast('Test running. Stats appear once someone joins.', 'warn');
 }
 
-function stopTest() {
-  if (S.mode !== 'test') return;
+function stopTestAudio() {
   clearTimeout(S.testTimer);
   try { S.osc.stop(); S.osc.disconnect(); S.oscGain.disconnect(); } catch { /* ignore */ }
   S.osc = null;
   el.testBtn.textContent = 'Connection test';
   el.testBtn.classList.remove('on');
+}
+
+function stopTest() {
+  if (S.mode !== 'test') return;
+  stopTestAudio();
   if (el.player.src && S.prevMode === 'movie') {
     S.mode = 'movie';
     el.pattern.classList.add('hidden');
@@ -788,7 +990,7 @@ function loadFile(file) {
     return;
   }
   initAudio();
-  if (S.mode === 'test') { S.prevMode = 'movie'; stopTestSilently(); }
+  if (S.mode === 'test') stopTestAudio();
   el.msg.classList.add('hidden');
   if (S.objectUrl) URL.revokeObjectURL(S.objectUrl);
   S.objectUrl = URL.createObjectURL(file); // streams from disk; never loads the whole file into memory
@@ -803,14 +1005,6 @@ function loadFile(file) {
   if (RISKY_EXT.test(file.name)) toast('Heads-up: ' + file.name.split('.').pop().toUpperCase() + ' files often fail in browsers. MP4 (H.264 + AAC) is safest.', 'warn', 8000);
   sendStatus();
   checkBattery();
-}
-
-function stopTestSilently() {
-  clearTimeout(S.testTimer);
-  try { S.osc.stop(); S.osc.disconnect(); S.oscGain.disconnect(); } catch { /* ignore */ }
-  S.osc = null;
-  el.testBtn.textContent = 'Connection test';
-  el.testBtn.classList.remove('on');
 }
 
 function grabMovieTrack(force) {
@@ -852,7 +1046,7 @@ function codecError(text, soft) {
   }
 }
 
-/* ----- Status to viewer ----- */
+/* ----- Status to viewers ----- */
 function hostState() {
   if (S.mode === 'test') return 'test';
   if (S.mode !== 'movie') return 'idle';
@@ -900,7 +1094,9 @@ async function checkBattery() {
 function startViewer(code) {
   S.role = 'viewer';
   S.code = code;
+  S.hostPeer = ID_PREFIX + code;
   showApp('viewer');
+  renderMics();
   el.start.classList.remove('hidden');
   showStatus('Connecting to host…');
   setConn('Connecting…', 'warn');
@@ -908,12 +1104,12 @@ function startViewer(code) {
     S.unlocked = true;
     el.start.classList.add('hidden');
     tryPlayViewer();
-    S.voiceAudio.play().catch(() => {});
+    playVoices();
   };
 
   const peer = makePeer();
   S.peer = peer;
-  peer.on('open', connectToHost);
+  peer.on('open', () => connectToHost());
   peer.on('call', handleIncomingCall);
   peer.on('disconnected', () => {
     if (peer.destroyed) return;
@@ -922,6 +1118,7 @@ function startViewer(code) {
   peer.on('error', (e) => {
     console.warn('peer error', e.type, e);
     if (e.type === 'peer-unavailable') {
+      if (!String(e.message || '').includes(S.hostPeer)) return; // another viewer's voice peer vanished
       setConn('Host not online yet, retrying…', 'warn');
       showStatus('Waiting for the host to open the room…');
       scheduleRetry();
@@ -933,13 +1130,11 @@ function startViewer(code) {
       send({ t: 'ping', ts: Date.now() });
       if (S.lastPong && Date.now() - S.lastPong > PEER_TIMEOUT_MS) {
         S.lastPong = 0;
-        setConn('Lost contact with host, reconnecting…', 'warn');
-        showStatus('Reconnecting to host…');
-        try { S.conn.close(); } catch { /* ignore */ }
+        const dead = S.conn;
         S.conn = null;
-        closeMovieCall();
-        scheduleRetry();
-        connectToHost();
+        try { dead.close(); } catch { /* ignore */ }
+        onConnLost();
+        connectToHost(true);
       }
     }
   }, PING_MS);
@@ -949,25 +1144,67 @@ function startViewer(code) {
   el.player.addEventListener('playing', () => onHostStatus({ state: S.hostState || 'playing' }));
 }
 
-function connectToHost() {
-  if (!S.peer || S.peer.destroyed) return;
+function connectToHost(force) {
+  if (!S.peer || S.peer.destroyed || S.rejected) return;
   if (S.peer.disconnected) { S.peer.reconnect(); return; }
-  if (S.conn) { try { S.conn.close(); } catch { /* ignore */ } S.conn = null; }
-  const conn = S.peer.connect(ID_PREFIX + S.code, { reliable: true });
+  if (S.conn && S.conn.open) return;
+  // Cross-network ICE can take several seconds: don't kill an attempt still in progress
+  if (!force && S.conn && Date.now() - S.connStarted < CONNECT_GRACE_MS) return;
+  if (S.conn) { const old = S.conn; S.conn = null; try { old.close(); } catch { /* ignore */ } }
+  S.connStarted = Date.now();
+  const conn = S.peer.connect(S.hostPeer, { reliable: true, metadata: { clientId: CLIENT_ID } });
   if (!conn) return;
-  attachConn(conn);
+  S.conn = conn;
+  conn.on('data', (m) => onData(m, conn));
+  conn.on('close', () => { if (S.conn === conn) { S.conn = null; onConnLost(); } });
+  conn.on('error', (e) => console.warn('data conn error', e));
   conn.on('open', () => {
     S.lastPong = Date.now();
     clearInterval(S.retryTimer); S.retryTimer = null;
     setConn('Connected to host', 'good');
-    addSys('Connected to host');
-    callVoice();
+    // Fresh connection: rebuild voice calls from scratch
+    for (const [p, c] of S.voiceOut) { S.voiceOut.delete(p); try { c.close(); } catch { /* ignore */ } }
     sendMicState();
   });
 }
 
+function onConnLost() {
+  if (S.rejected) return;
+  addSys('Connection to host lost, reconnecting…');
+  setConn('Reconnecting…', 'warn');
+  showStatus('Reconnecting to host…');
+  closeMovieCall();
+  scheduleRetry();
+}
+
+function closeMovieCall() {
+  if (S.movieCall) { try { S.movieCall.close(); } catch { /* ignore */ } }
+  S.movieCall = null;
+  S.prev = null;
+}
+
+function onRoomFull() {
+  S.rejected = true;
+  clearInterval(S.retryTimer); S.retryTimer = null;
+  closeMovieCall();
+  closeAllVoice();
+  setConn('Room is full', 'bad');
+  showStatus('');
+  el.start.classList.add('hidden');
+  showMsg('This room is full',
+    `<p>Rooms have one host and up to ${MAX_VIEWERS} viewers, and all seats are taken.</p>` +
+    '<p>If one of them is your own extra tab or device, close it and try again.</p><p><button class="btn primary" id="retryJoin">Try again</button></p>');
+  $('#retryJoin').onclick = () => {
+    S.rejected = false;
+    el.msg.classList.add('hidden');
+    setConn('Connecting…', 'warn');
+    connectToHost(true);
+    scheduleRetry();
+  };
+}
+
 function scheduleRetry() {
-  if (S.retryTimer) return;
+  if (S.retryTimer || S.rejected) return;
   S.retryTimer = setInterval(() => {
     if (S.conn && S.conn.open) { clearInterval(S.retryTimer); S.retryTimer = null; return; }
     connectToHost();
@@ -977,8 +1214,7 @@ function scheduleRetry() {
 function tryPlayViewer() {
   if (!el.player.srcObject) return;
   el.player.play().then(() => el.start.classList.add('hidden')).catch(() => {
-    // Autoplay blocked: keep/show the click-to-start overlay
-    el.start.classList.remove('hidden');
+    el.start.classList.remove('hidden'); // autoplay blocked: keep the click-to-start overlay
   });
 }
 

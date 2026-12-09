@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Watch Together</title>
-  <meta name="description" content="Stream a local movie peer-to-peer to one friend. No upload, no server.">
+  <meta name="description" content="Stream a local movie peer-to-peer to up to 3 friends. No upload, no server.">
   <link rel="stylesheet" href="style.css">
   <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js" defer></script>
   <script src="app.js" defer></script>
@@ -15,7 +15,7 @@
 <div id="landing" class="screen">
   <div class="card">
     <h1>🎬 Watch Together</h1>
-    <p class="lead">Stream a movie from your laptop to one friend, peer-to-peer. No upload, no server, no account.</p>
+    <p class="lead">Stream a movie from your laptop to up to 3 friends, peer-to-peer. No upload, no server, no account.</p>
     <button id="createBtn" class="btn primary big">Create room</button>
     <div class="or"><span>or join with a code</span></div>
     <form id="joinForm" class="row">
@@ -88,13 +88,14 @@
           <button id="micBtn" class="btn">🎙 Turn on mic</button>
           <button id="micMuteBtn" class="btn hidden">Mute</button>
         </div>
-        <p id="peerMic" class="muted small">Friend's mic: off</p>
+        <p id="peerMic" class="muted small">Nobody else has a mic on</p>
         <p class="muted small">🎧 Use headphones to avoid echo.</p>
       </div>
 
       <details id="statsPanel" class="panel">
         <summary><h3>Connection</h3></summary>
         <dl class="stats">
+          <dt class="host-only">Viewer</dt><dd id="sWho" class="host-only">—</dd>
           <dt>Type</dt><dd id="sType">—</dd>
           <dt>Round trip</dt><dd id="sRtt">—</dd>
           <dt>Bitrate</dt><dd id="sRate">—</dd>
