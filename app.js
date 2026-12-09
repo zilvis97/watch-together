@@ -281,6 +281,12 @@ function onData(m, conn, v) {
       if (!host) { addSys(`${m.name} left`); S.mics.delete(m.name); renderMics(); closeVoiceWith(m.peer); }
       break;
     case 'full': if (!host) onRoomFull(); break;
+    case 'control':
+      if (host && (m.a === 'play' || m.a === 'pause')) applyPlayPause(m.a, v.name, true);
+      break;
+    case 'sys':
+      if (!host) addSys(m.actor && m.actor === S.myName ? String(m.text).replace(m.actor, 'You') : String(m.text));
+      break;
   }
 }
 
@@ -603,12 +609,24 @@ el.stage.addEventListener('mousemove', () => {
   clearTimeout(ctlTimer);
   ctlTimer = setTimeout(() => el.stage.classList.remove('show-controls'), 2500);
 });
-el.player.addEventListener('dblclick', toggleFs);
+// Single click = play/pause (anyone), double click = fullscreen. Delay the single
+// click so a double click doesn't also toggle playback twice.
+let clickTimer;
+el.player.addEventListener('click', () => {
+  clearTimeout(clickTimer);
+  clickTimer = setTimeout(playPause, 250);
+});
+el.player.addEventListener('dblclick', () => { clearTimeout(clickTimer); toggleFs(); });
+el.playBtn.onclick = playPause;
+function playPause() {
+  if (S.role === 'host') togglePlay();
+  else requestPlayPause();
+}
 document.addEventListener('keydown', (e) => {
-  if (e.target.closest('input, textarea, dialog')) return;
+  if (e.target.closest?.('input, textarea, dialog, select')) return;
   if (e.key === 'f' || e.key === 'F') toggleFs();
   else if (e.key === 'm' || e.key === 'M') el.muteBtn.click();
-  else if (S.role === 'host' && e.key === ' ') { e.preventDefault(); togglePlay(); }
+  else if (e.key === ' ' || e.key === 'k' || e.key === 'K') { e.preventDefault(); playPause(); }
   else if (S.role === 'host' && e.key === 'ArrowRight') seekBy(10);
   else if (S.role === 'host' && e.key === 'ArrowLeft') seekBy(-10);
 });
@@ -811,8 +829,6 @@ function bindHostUi() {
     if (f) loadFile(f); else if (S.mode !== 'idle') el.drop.classList.add('hidden');
   });
 
-  el.playBtn.onclick = togglePlay;
-  el.player.addEventListener('click', () => { if (S.mode === 'movie') togglePlay(); });
   let seeking = false;
   el.seek.addEventListener('input', () => {
     seeking = true;
@@ -849,9 +865,23 @@ function bindHostUi() {
 
 function togglePlay() {
   if (S.mode !== 'movie') return;
+  applyPlayPause(el.player.paused ? 'play' : 'pause', 'Host');
+}
+
+// Apply a play/pause from the host or a viewer, and tell everyone who did it.
+function applyPlayPause(action, who, fromViewer) {
+  if (S.mode !== 'movie') return;
+  const p = el.player;
+  if (action === 'pause' && p.paused) return;
+  if (action === 'play' && !p.paused) return;
+  S.lastActor = who;
   resumeAudio();
-  if (el.player.paused) el.player.play().catch((e) => toast('Couldn’t play: ' + e.message, 'error'));
-  else el.player.pause();
+  if (action === 'pause') p.pause();
+  else p.play().catch((e) => toast('Couldn’t play: ' + e.message, 'error'));
+  const verb = action === 'pause' ? 'paused' : 'resumed';
+  addSys(who === 'Host' ? `You ${verb}` : `${who} ${verb}`);
+  if (fromViewer) toast(`${who} ${verb}`, '', 2500);
+  send({ t: 'sys', text: `${who} ${verb}`, actor: who });
 }
 function seekBy(d) {
   if (S.mode !== 'movie' || !el.player.duration) return;
@@ -1112,7 +1142,7 @@ function hostState() {
 }
 function sendStatus() {
   if (S.role !== 'host') return;
-  send({ t: 'status', state: hostState(), title: S.mode === 'movie' ? S.title : '', time: el.player.currentTime || 0, dur: el.player.duration || 0 });
+  send({ t: 'status', state: hostState(), by: S.lastActor || 'Host', title: S.mode === 'movie' ? S.title : '', time: el.player.currentTime || 0, dur: el.player.duration || 0 });
 }
 
 /* ----- Wake lock & battery ----- */
@@ -1311,14 +1341,29 @@ function tryPlayViewer() {
   });
 }
 
+// Viewer: ask the host to play/pause; the host applies it for everyone.
+let lastRequest = 0;
+function requestPlayPause() {
+  if (!(S.conn && S.conn.open)) { toast('Not connected to the host', 'warn'); return; }
+  if (!['playing', 'paused', 'buffering', 'ended'].includes(S.hostState)) {
+    toast('Nothing is playing yet. The host needs to load a movie.', 'warn');
+    return;
+  }
+  if (Date.now() - lastRequest < 400) return; // ignore accidental double presses
+  lastRequest = Date.now();
+  send({ t: 'control', a: S.hostState === 'playing' || S.hostState === 'buffering' ? 'pause' : 'play' });
+}
+
 function onHostStatus(m) {
   if (S.role !== 'viewer') return;
   S.hostState = m.state;
+  el.playBtn.textContent = m.state === 'playing' || m.state === 'buffering' ? '⏸' : '▶';
   if (m.title !== undefined) document.title = m.title ? `${m.title} · Watch Together` : 'Watch Together';
   if (!el.player.srcObject) { showStatus('Connecting to stream…'); return; }
+  const by = !m.by || m.by === 'Host' ? 'host' : m.by === S.myName ? 'you' : m.by;
   const map = {
     idle: '', // the stream itself shows a "waiting" card
-    paused: '⏸ Paused by host',
+    paused: `⏸ Paused by ${by}`,
     buffering: '⏳ Buffering…',
     ended: 'The end 🎬',
     playing: '',
