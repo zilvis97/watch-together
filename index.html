@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Watch Together</title>
+  <meta name="description" content="Stream a local movie peer-to-peer to one friend. No upload, no server.">
+  <link rel="stylesheet" href="style.css">
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+
+<!-- Landing -->
+<div id="landing" class="screen">
+  <div class="card">
+    <h1>🎬 Watch Together</h1>
+    <p class="lead">Stream a movie from your laptop to one friend, peer-to-peer. No upload, no server, no account.</p>
+    <button id="createBtn" class="btn primary big">Create room</button>
+    <div class="or"><span>or join with a code</span></div>
+    <form id="joinForm" class="row">
+      <input id="joinCode" placeholder="abc-3f9k" autocomplete="off" spellcheck="false">
+      <button class="btn">Join</button>
+    </form>
+    <p id="landingNote" class="note"></p>
+  </div>
+</div>
+
+<!-- App -->
+<div id="app" class="screen hidden">
+  <header class="topbar">
+    <div class="brand">🎬 Watch Together</div>
+    <div class="room">
+      <span class="muted">Room</span> <code id="roomCode">—</code>
+      <button id="copyBtn" class="btn small host-only">Copy link</button>
+    </div>
+    <div class="conn"><span id="connDot" class="dot"></span><span id="connText">Starting…</span></div>
+    <span id="badge" class="badge none" title="No stream yet">—</span>
+    <button id="settingsBtn" class="btn small ghost" title="Settings">⚙︎</button>
+  </header>
+
+  <main class="layout">
+    <section id="stage" class="stage">
+      <video id="player" playsinline></video>
+      <canvas id="pattern" width="1280" height="720" class="hidden"></canvas>
+
+      <div id="drop" class="overlay drop host-only">
+        <div>
+          <div class="drop-icon">📂</div>
+          <p><strong>Drop a movie here</strong> or</p>
+          <label class="btn primary">Choose file<input id="fileInput2" type="file" accept="video/*,.mkv" hidden></label>
+          <p class="muted small">MP4 (H.264 + AAC) works best. Before the movie, try the
+            <button id="testBtn2" class="link">connection test</button>.</p>
+        </div>
+      </div>
+
+      <div id="status" class="overlay status hidden"></div>
+      <div id="msg" class="overlay msg hidden"></div>
+      <div id="start" class="overlay start hidden">
+        <button id="startBtn" class="btn primary big">▶ Click to start</button>
+      </div>
+      <div id="reactLayer" class="react-layer"></div>
+
+      <div id="controls" class="controls">
+        <button id="playBtn" class="ctl host-only" title="Play/Pause (Space)">▶</button>
+        <span id="time" class="time host-only">0:00 / 0:00</span>
+        <input id="seek" class="seek host-only" type="range" min="0" max="1000" value="0">
+        <span class="spacer"></span>
+        <button id="muteBtn" class="ctl" title="Mute (M)">🔊</button>
+        <input id="vol" class="vol" type="range" min="0" max="1" step="0.01" value="1">
+        <button id="fsBtn" class="ctl" title="Fullscreen (F)">⛶</button>
+      </div>
+    </section>
+
+    <aside class="side">
+      <div class="panel host-only">
+        <h3>Movie</h3>
+        <p id="nowPlaying" class="muted small">No movie loaded</p>
+        <div class="row">
+          <label class="btn">Load movie<input id="fileInput" type="file" accept="video/*,.mkv" hidden></label>
+          <button id="testBtn" class="btn">Connection test</button>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h3>Voice</h3>
+        <div class="row">
+          <button id="micBtn" class="btn">🎙 Turn on mic</button>
+          <button id="micMuteBtn" class="btn hidden">Mute</button>
+        </div>
+        <p id="peerMic" class="muted small">Friend's mic: off</p>
+        <p class="muted small">🎧 Use headphones to avoid echo.</p>
+      </div>
+
+      <details id="statsPanel" class="panel">
+        <summary><h3>Connection</h3></summary>
+        <dl class="stats">
+          <dt>Type</dt><dd id="sType">—</dd>
+          <dt>Round trip</dt><dd id="sRtt">—</dd>
+          <dt>Bitrate</dt><dd id="sRate">—</dd>
+          <dt>Resolution</dt><dd id="sRes">—</dd>
+          <dt>FPS</dt><dd id="sFps">—</dd>
+          <dt>Packet loss</dt><dd id="sLoss">—</dd>
+        </dl>
+      </details>
+
+      <div class="panel chat">
+        <h3>Chat</h3>
+        <div id="chatLog" class="chat-log"></div>
+        <div id="reactBar" class="react-bar"></div>
+        <form id="chatForm" class="row">
+          <input id="chatInput" placeholder="Say something…" autocomplete="off" maxlength="500">
+          <button class="btn">Send</button>
+        </form>
+      </div>
+    </aside>
+  </main>
+</div>
+
+<dialog id="settings">
+  <form method="dialog" id="settingsForm">
+    <h2>Settings</h2>
+    <p class="muted small">Optional TURN relay, for networks where a direct connection fails. Saved only in this browser. Both people should enter the same values.</p>
+    <label>TURN URLs <span class="muted">(comma-separated)</span>
+      <input id="turnUrls" placeholder="turn:relay.example.com:3478, turns:relay.example.com:443"></label>
+    <label>Username <input id="turnUser" autocomplete="off"></label>
+    <label>Credential <input id="turnCred" type="password" autocomplete="off"></label>
+    <p class="muted small">Changes apply after a reload.</p>
+    <div class="row end">
+      <button value="clear" class="btn ghost">Clear</button>
+      <button value="cancel" class="btn ghost">Cancel</button>
+      <button value="save" class="btn primary">Save &amp; reload</button>
+    </div>
+  </form>
+</dialog>
+
+<div id="toasts" class="toasts"></div>
+</body>
+</html>

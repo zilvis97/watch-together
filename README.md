@@ -1,0 +1,20 @@
+# Watch Together
+
+Static page: host streams a local movie peer-to-peer (WebRTC via PeerJS) to one viewer. No backend.
+
+## Run locally
+```bash
+npx serve .
+```
+Open `http://localhost:3000`, click **Create room**, copy link, open it in a second tab.
+
+## Deploy (GitHub Pages)
+1. Push to a public repo.
+2. Settings → Pages → deploy from `main` branch root.
+
+## Notes
+- Host: Chrome / Edge / Firefox (Safari can't `captureStream()`). Viewer: any modern browser.
+- Best files: MP4 (H.264 + AAC). Fix others: `ffmpeg -i in.mkv -c:v copy -c:a aac out.mp4`.
+- Direct connection fails? Add TURN credentials in ⚙︎ Settings on both sides.
+- Self-hosted signaling: edit `PEER_SERVER` in `app.js`.
+- Files: `index.html`, `style.css`, `app.js`.
