@@ -174,3 +174,10 @@ dialog label input { display: block; width: 100%; margin-top: 4px; }
   .controls { opacity: 1; }
   .conn { margin-left: 0; }
 }
+
+/* Quality picker */
+.quality { margin-top: 10px; color: var(--muted); font-size: 12px; }
+.quality select {
+  flex: 1; background: var(--bg); color: var(--text); border: 1px solid var(--line);
+  border-radius: 8px; padding: 6px 8px; font: inherit; font-size: 13px;
+}

@@ -7,9 +7,15 @@ const PEER_SERVER = {};
 const DEFAULT_ICE = [{ urls: 'stun:stun.l.google.com:19302' }];
 const ID_PREFIX = 'wt-';
 const MAX_VIEWERS = 3;
-// Host sends one stream per viewer, so the per-viewer cap shrinks as viewers join
-// (1 → 6 Mbps, 2 → 4 Mbps each, 3 → 3 Mbps each) to keep total upload ≤ ~9 Mbps.
-const BITRATE_BY_COUNT = [6_000_000, 6_000_000, 4_000_000, 3_000_000];
+// Host sends one stream per viewer: each viewer gets min(perViewer, totalUpload / viewers).
+// WebRTC still adapts downward on weak links; these are ceilings.
+const QUALITY = {
+  high: { label: 'High', per: 10_000_000, total: 16_000_000, maxHeight: 0 },
+  medium: { label: 'Medium', per: 5_000_000, total: 10_000_000, maxHeight: 0 },
+  saver: { label: 'Data saver', per: 1_500_000, total: 4_500_000, maxHeight: 720 },
+};
+let qualityKey = (() => { try { return QUALITY[localStorage.getItem('wt.quality')] ? localStorage.getItem('wt.quality') : 'high'; } catch { return 'high'; } })();
+const capFor = (n) => Math.min(QUALITY[qualityKey].per, QUALITY[qualityKey].total / Math.max(1, n));
 const TEST_SECONDS = 60;
 const STATS_MS = 2000;
 const PING_MS = 2000;
@@ -723,7 +729,8 @@ function onViewerConnection(conn) {
     retuneAll();
     updateHostConn();
     if (openViewers().length >= 2) {
-      toast(`You’re sending ${openViewers().length} separate streams. Plan on ~${(openViewers().length * BITRATE_BY_COUNT[openViewers().length] / 1e6).toFixed(0)} Mbps upload.`, 'warn', 7000);
+      const n = openViewers().length;
+      toast(`You’re sending ${n} separate streams. Plan on up to ~${Math.round((n * capFor(n)) / 1e6)} Mbps upload (lower the Quality setting if it stutters).`, 'warn', 7000);
     }
   });
 }
@@ -782,6 +789,14 @@ function bindHostUi() {
   el.fileInput.onchange = onFile(el.fileInput);
   el.fileInput2.onchange = onFile(el.fileInput2);
   el.testBtn.onclick = el.testBtn2.onclick = () => (S.mode === 'test' ? stopTest() : startTest());
+  const qSel = $('#qualitySel');
+  qSel.value = qualityKey;
+  qSel.onchange = () => {
+    qualityKey = qSel.value;
+    try { localStorage.setItem('wt.quality', qualityKey); } catch { /* ignore */ }
+    retuneAll();
+    toast(`Quality: ${QUALITY[qualityKey].label}`, 'good', 2500);
+  };
 
   ['dragenter', 'dragover'].forEach((ev) => el.stage.addEventListener(ev, (e) => {
     e.preventDefault(); el.drop.classList.remove('hidden'); el.drop.classList.add('over');
@@ -873,13 +888,15 @@ function outgoingStream() {
 
 function setVideoTrack(track) {
   if (!track) return;
-  try { track.contentHint = S.mode === 'idle' ? 'detail' : 'motion'; } catch { /* ignore */ }
+  // Movie: no hint, so the encoder balances sharpness and smoothness instead of
+  // sacrificing resolution ('motion') whenever bandwidth dips.
+  try { track.contentHint = S.mode === 'movie' ? '' : S.mode === 'test' ? 'motion' : 'detail'; } catch { /* ignore */ }
   S.videoTrack = track;
   for (const v of S.viewers.values()) {
     if (!v.call || !v.call.peerConnection) continue;
     const sender = v.sender || v.call.peerConnection.getSenders().find((s) => s.track && s.track.kind === 'video');
     if (!sender) continue;
-    sender.replaceTrack(track).catch((e) => {
+    sender.replaceTrack(track).then(() => tuneSender(v)).catch((e) => {
       console.warn('replaceTrack failed, re-calling', v.name, e);
       callViewer(v);
     });
@@ -908,14 +925,18 @@ async function tuneSender(v) {
   if (!sender) return;
   v.sender = sender;
   const n = Math.max(1, Math.min(MAX_VIEWERS, openViewers().length));
-  try {
+  const q = QUALITY[qualityKey];
+  const srcH = (sender.track && sender.track.getSettings && sender.track.getSettings().height) || el.player.videoHeight || 0;
+  const apply = async (withPref) => {
     const p = sender.getParameters();
     if (!p.encodings || !p.encodings.length) p.encodings = [{}];
-    p.encodings[0].maxBitrate = BITRATE_BY_COUNT[n];
-    p.degradationPreference = 'maintain-framerate';
+    p.encodings[0].maxBitrate = Math.round(capFor(n));
+    p.encodings[0].scaleResolutionDownBy = q.maxHeight && srcH > q.maxHeight ? srcH / q.maxHeight : 1;
+    if (withPref) p.degradationPreference = 'balanced';
     await sender.setParameters(p);
-  } catch (e) {
-    console.warn('setParameters failed', e);
+  };
+  try { await apply(true); } catch {
+    try { await apply(false); } catch (e) { console.warn('setParameters failed', e); }
   }
 }
 function retuneAll() {
