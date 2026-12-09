@@ -16,6 +16,7 @@ const PING_MS = 2000;
 const PEER_TIMEOUT_MS = 12000;
 const CONNECT_GRACE_MS = 10000; // don't cancel a connection attempt younger than this
 const RETRY_MS = 3000;
+const STUCK_MS = 20000; // viewer: explain what's wrong after this long without a connection
 const REACTIONS = ['😂', '😮', '❤️', '👏', '😱', '🔥', '😭', '👀'];
 const FFMPEG_HINT = 'ffmpeg -i in.mkv -c:v copy -c:a aac out.mp4';
 // Stable per-tab id so the host can tell "same viewer reconnecting" from "a new viewer"
@@ -44,7 +45,7 @@ const el = {
   sRes: $('#sRes'), sFps: $('#sFps'), sLoss: $('#sLoss'),
   chatLog: $('#chatLog'), chatForm: $('#chatForm'), chatInput: $('#chatInput'), reactBar: $('#reactBar'),
   settings: $('#settings'), settingsForm: $('#settingsForm'), turnUrls: $('#turnUrls'), turnUser: $('#turnUser'), turnCred: $('#turnCred'),
-  toasts: $('#toasts'),
+  turnSource: $('#turnSource'), toasts: $('#toasts'),
 };
 
 function toast(text, kind = '', ms = 5000) {
@@ -73,9 +74,26 @@ const normalizeCode = (c) => (c || '').trim().toLowerCase().replace(/^.*#room=/,
 function loadTurn() {
   try { return JSON.parse(localStorage.getItem('wt.turn') || 'null'); } catch { return null; }
 }
+// TURN settings travel in the share link's #fragment (never sent to any server),
+// so the viewer doesn't have to type them.
+function encodeTurn(t) {
+  const json = JSON.stringify({ u: t.urls, n: t.username || '', c: t.credential || '' });
+  return btoa(unescape(encodeURIComponent(json))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function decodeTurn(s) {
+  try {
+    const o = JSON.parse(decodeURIComponent(escape(atob(s.replace(/-/g, '+').replace(/_/g, '/')))));
+    return o && o.u ? { urls: String(o.u), username: String(o.n || ''), credential: String(o.c || '') } : null;
+  } catch { return null; }
+}
+let linkTurn = null; // set from #turn=... when a viewer opens a link that carries it
+function activeTurn() {
+  const t = linkTurn || loadTurn();
+  return t && t.urls ? t : null;
+}
 function iceServers() {
   const list = [...DEFAULT_ICE];
-  const t = loadTurn();
+  const t = activeTurn();
   if (t && t.urls) {
     const urls = t.urls.split(',').map((s) => s.trim()).filter(Boolean);
     if (urls.length) list.push({ urls, username: t.username || undefined, credential: t.credential || undefined });
@@ -88,7 +106,8 @@ function makePeer(id) {
 }
 
 el.settingsBtn.onclick = () => {
-  const t = loadTurn() || {};
+  const t = activeTurn() || {};
+  el.turnSource.textContent = linkTurn ? 'These came with the room link. Saving keeps them in this browser too.' : '';
   el.turnUrls.value = t.urls || '';
   el.turnUser.value = t.username || '';
   el.turnCred.value = t.credential || '';
@@ -97,15 +116,23 @@ el.settingsBtn.onclick = () => {
 el.settings.addEventListener('close', () => {
   const v = el.settings.returnValue;
   if (v === 'save') {
+    if (S.role === 'viewer') stripTurnFromHash();
     localStorage.setItem('wt.turn', JSON.stringify({
       urls: el.turnUrls.value.trim(), username: el.turnUser.value.trim(), credential: el.turnCred.value,
     }));
     location.reload();
   } else if (v === 'clear') {
     localStorage.removeItem('wt.turn');
+    stripTurnFromHash();
     location.reload();
   }
 });
+function stripTurnFromHash() {
+  const h = new URLSearchParams(location.hash.slice(1));
+  if (!h.has('turn')) return;
+  h.delete('turn');
+  history.replaceState(null, '', '#' + h.toString());
+}
 
 /* ================= State ================= */
 const S = {
@@ -146,6 +173,7 @@ function boot() {
   }
 
   const hash = new URLSearchParams(location.hash.slice(1));
+  if (hash.get('turn')) linkTurn = decodeTurn(hash.get('turn'));
   if (hash.get('room')) return startViewer(normalizeCode(hash.get('room')));
   if (hash.get('host')) return startHost(normalizeCode(hash.get('host')));
 
@@ -178,7 +206,10 @@ function setConn(text, state = '') {
   el.connDot.className = 'dot ' + state;
 }
 
-const shareLink = () => location.origin + location.pathname + '#room=' + S.code;
+function shareLink() {
+  const t = activeTurn();
+  return location.origin + location.pathname + '#room=' + S.code + (t ? '&turn=' + encodeTurn(t) : '');
+}
 
 /* ================= Messaging ================= */
 function connSend(conn, msg) {
@@ -741,8 +772,11 @@ function peerErrorToast(e) {
 
 function bindHostUi() {
   el.copyBtn.onclick = async () => {
-    try { await navigator.clipboard.writeText(shareLink()); toast('Link copied: ' + shareLink(), 'good'); }
-    catch { prompt('Copy this link:', shareLink()); }
+    try {
+      await navigator.clipboard.writeText(shareLink());
+      toast(activeTurn() ? 'Link copied (includes your TURN relay settings)' : 'Link copied: ' + shareLink(), 'good');
+      if (!activeTurn()) toast('Friend on another network stuck on “Connecting”? Add a TURN relay in ⚙︎ Settings, then copy the link again.', '', 8000);
+    } catch { prompt('Copy this link:', shareLink()); }
   };
   const onFile = (input) => () => { if (input.files[0]) loadFile(input.files[0]); input.value = ''; };
   el.fileInput.onchange = onFile(el.fileInput);
@@ -1119,13 +1153,16 @@ function startViewer(code) {
     console.warn('peer error', e.type, e);
     if (e.type === 'peer-unavailable') {
       if (!String(e.message || '').includes(S.hostPeer)) return; // another viewer's voice peer vanished
+      S.hostMissingAt = Date.now();
       setConn('Host not online yet, retrying…', 'warn');
       showStatus('Waiting for the host to open the room…');
       scheduleRetry();
     } else peerErrorToast(e);
   });
 
+  S.waitSince = Date.now();
   S.pingTimer = setInterval(() => {
+    if (!(S.conn && S.conn.open) && !S.rejected && !S.stuckShown && Date.now() - S.waitSince > STUCK_MS) showStuck();
     if (S.conn && S.conn.open) {
       send({ t: 'ping', ts: Date.now() });
       if (S.lastPong && Date.now() - S.lastPong > PEER_TIMEOUT_MS) {
@@ -1158,8 +1195,13 @@ function connectToHost(force) {
   conn.on('data', (m) => onData(m, conn));
   conn.on('close', () => { if (S.conn === conn) { S.conn = null; onConnLost(); } });
   conn.on('error', (e) => console.warn('data conn error', e));
+  // ICE failure here = host found, but no network path between us (needs TURN)
+  conn.peerConnection?.addEventListener('iceconnectionstatechange', () => {
+    if (conn.peerConnection.iceConnectionState === 'failed' && S.conn === conn && !S.stuckShown) showStuck();
+  });
   conn.on('open', () => {
     S.lastPong = Date.now();
+    if (S.stuckShown) { S.stuckShown = false; el.msg.classList.add('hidden'); }
     clearInterval(S.retryTimer); S.retryTimer = null;
     setConn('Connected to host', 'good');
     // Fresh connection: rebuild voice calls from scratch
@@ -1170,6 +1212,8 @@ function connectToHost(force) {
 
 function onConnLost() {
   if (S.rejected) return;
+  S.waitSince = Date.now();
+  S.stuckShown = false;
   addSys('Connection to host lost, reconnecting…');
   setConn('Reconnecting…', 'warn');
   showStatus('Reconnecting to host…');
@@ -1181,6 +1225,34 @@ function closeMovieCall() {
   if (S.movieCall) { try { S.movieCall.close(); } catch { /* ignore */ } }
   S.movieCall = null;
   S.prev = null;
+}
+
+function showStuck() {
+  S.stuckShown = true;
+  const keepTrying = '<p class="small muted">This page keeps retrying in the background.</p>';
+  if (S.hostMissingAt && Date.now() - S.hostMissingAt < 10000) {
+    setConn('Host not found', 'bad');
+    showMsg('Can’t find the room',
+      `<p>Nobody is hosting room <b>${S.code}</b> right now.</p>` +
+      '<ul><li>Check the host still has the Watch Together page open.</li>' +
+      '<li>If the host reloaded or created a new room, ask for the new link.</li></ul>' + keepTrying);
+    return;
+  }
+  setConn('Can’t reach host', 'bad');
+  if (activeTurn()) {
+    showMsg('Can’t connect, even through the relay',
+      '<p>The host is online, but the connection through your TURN relay failed too.</p>' +
+      '<ul><li>Check the TURN username and credential in ⚙︎ Settings are correct and not expired.</li>' +
+      '<li>Make sure the URLs include a TCP/443 option, e.g. <code>turns:…:443?transport=tcp</code>. Strict networks block everything else.</li>' +
+      '<li>Check the relay’s free data allowance isn’t used up.</li></ul>' + keepTrying);
+  } else {
+    showMsg('Can’t connect to the host',
+      '<p>The host is online, but your two networks won’t allow a direct connection. This is common on office, school, hotel or mobile networks.</p>' +
+      '<p><b>Fix (needs a free TURN relay):</b></p>' +
+      '<ol><li><b>Host:</b> open ⚙︎ Settings, paste the TURN details from a provider (e.g. Metered Open Relay), Save.</li>' +
+      '<li><b>Host:</b> click <b>Copy link</b> again and send the new link. It carries the relay settings.</li>' +
+      '<li><b>You:</b> open the new link.</li></ol>' + keepTrying);
+  }
 }
 
 function onRoomFull() {

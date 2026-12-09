@@ -121,7 +121,9 @@
 <dialog id="settings">
   <form method="dialog" id="settingsForm">
     <h2>Settings</h2>
-    <p class="muted small">Optional TURN relay, for networks where a direct connection fails. Saved only in this browser. Both people should enter the same values.</p>
+    <p class="muted small">TURN relay, for when you’re on different networks and the viewer is stuck on “Connecting”. Get free credentials from a TURN provider (e.g. Metered Open Relay). Saved only in this browser.</p>
+    <p class="muted small"><b>Host:</b> once saved, the link you copy carries these settings, so viewers don’t need to enter anything.</p>
+    <p id="turnSource" class="small"></p>
     <label>TURN URLs <span class="muted">(comma-separated)</span>
       <input id="turnUrls" placeholder="turn:relay.example.com:3478, turns:relay.example.com:443"></label>
     <label>Username <input id="turnUser" autocomplete="off"></label>
