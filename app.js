@@ -230,6 +230,7 @@ function send(msg, except) {
   }
 }
 const openViewers = () => [...S.viewers.values()].filter((v) => v.conn && v.conn.open);
+const streamingViewers = () => openViewers().filter((v) => !v.local);
 
 function onData(m, conn, v) {
   if (!m || typeof m !== 'object') return;
@@ -283,6 +284,18 @@ function onData(m, conn, v) {
     case 'full': if (!host) onRoomFull(); break;
     case 'control':
       if (host && (m.a === 'play' || m.a === 'pause')) applyPlayPause(m.a, v.name, true);
+      break;
+    case 'fileinfo': if (!host) onFileInfo(m); break;
+    case 'sync': if (!host) onSync(m); break;
+    case 'localmode':
+      if (host) {
+        v.local = !!m.on;
+        if (v.local) { if (v.call) { try { v.call.close(); } catch { /* ignore */ } v.call = null; } addSys(`${v.name} is watching their own copy (original quality)`); }
+        else { callViewer(v); addSys(`${v.name} switched back to the stream`); }
+        retuneAll();
+        updateHostConn();
+        sendSync();
+      }
       break;
     case 'sys':
       if (!host) addSys(m.actor && m.actor === S.myName ? String(m.text).replace(m.actor, 'You') : String(m.text));
@@ -443,6 +456,7 @@ function handleIncomingCall(call) {
     return;
   }
   if (S.role === 'viewer' && kind === 'movie' && call.peer === S.hostPeer) {
+    if (S.local) { call.close(); send({ t: 'localmode', on: true }); return; } // playing our own copy
     closeMovieCall();
     S.movieCall = call;
     call.answer();
@@ -534,16 +548,22 @@ async function readStats(pc, holder) {
 
 async function collectStats() {
   if (S.role === 'viewer') {
+    if (S.local) { renderLocalStats(); return; }
     const s = await readStats(S.movieCall && S.movieCall.peerConnection, S);
+    S.lastStats = s;
     renderStats(s, s ? statsLine(s) : 'No stream yet');
     return;
   }
   const rows = [];
-  for (const v of openViewers()) {
+  for (const v of streamingViewers()) {
     const s = await readStats(v.call && v.call.peerConnection, v);
     if (s) rows.push({ v, s, q: quality(s) });
   }
-  if (!rows.length) { renderStats(null, 'No viewers yet'); return; }
+  if (!rows.length) {
+    const locals = openViewers().length;
+    renderStats(null, locals ? 'All viewers are watching their own copy' : 'No viewers yet');
+    return;
+  }
   const rank = { poor: 3, ok: 2, good: 1 };
   rows.sort((a, b) => (rank[b.q] || 0) - (rank[a.q] || 0));
   const worst = rows[0];
@@ -656,6 +676,7 @@ function startHost(code) {
       const stale = v.conn && v.conn.open ? now - v.seen > PEER_TIMEOUT_MS * 1.5 : now - v.joinedAt > CONNECT_GRACE_MS * 3;
       if (stale) removeViewer(v, 'timed out');
     }
+    renderUploads();
   }, PING_MS);
   S.statsTimer = setInterval(collectStats, STATS_MS);
   addSys(`Room created. Share the link with up to ${MAX_VIEWERS} friends.`);
@@ -699,6 +720,7 @@ function freeNum() {
 }
 
 function onViewerConnection(conn) {
+  if (conn.metadata && conn.metadata.kind === 'file') return onFileConnection(conn);
   const clientId = (conn.metadata && conn.metadata.clientId) || conn.peer;
   let v = S.viewers.get(clientId);
   // Free slots held by viewers that are gone
@@ -722,6 +744,7 @@ function onViewerConnection(conn) {
   }
   v.conn = conn;
   v.peerId = conn.peer;
+  v.local = !!(conn.metadata && conn.metadata.local); // watching their own copy: no stream needed
   v.joinedAt = Date.now();
   v.seen = Date.now();
   conn.on('data', (m) => onData(m, conn, v));
@@ -737,7 +760,8 @@ function onViewerConnection(conn) {
     } else {
       addSys(`${v.name} reconnected`);
     }
-    callViewer(v);
+    if (!v.local) callViewer(v);
+    connSend(conn, fileInfoMsg());
     sendStatus();
     // Bring the newcomer up to date on who has a mic on
     connSend(conn, { t: 'mic', from: 'Host', ...micState() });
@@ -746,8 +770,8 @@ function onViewerConnection(conn) {
     syncVoice();
     retuneAll();
     updateHostConn();
-    if (openViewers().length >= 2) {
-      const n = openViewers().length;
+    if (streamingViewers().length >= 2) {
+      const n = streamingViewers().length;
       toast(`You’re sending ${n} separate streams. Plan on up to ~${Math.round((n * capFor(n)) / 1e6)} Mbps upload (lower the Quality setting if it stutters).`, 'warn', 7000);
     }
   });
@@ -761,6 +785,7 @@ function removeViewer(v, reason) {
   if (conn) { try { conn.close(); } catch { /* ignore */ } }
   if (v.call) { try { v.call.close(); } catch { /* ignore */ } v.call = null; }
   if (v.peerId) closeVoiceWith(v.peerId);
+  stopUpload(v.id);
   S.mics.delete(v.name);
   renderMics();
   addSys(`${v.name} ${reason}`);
@@ -777,8 +802,9 @@ function sendRoster() {
 function updateHostConn() {
   if (!S.peer || !S.peer.open) return;
   const n = openViewers().length;
+  const local = openViewers().filter((v) => v.local).length;
   if (!n) setConn('Waiting for viewers…', 'warn');
-  else setConn(`${n}/${MAX_VIEWERS} viewer${n > 1 ? 's' : ''} connected`, 'good');
+  else setConn(`${n}/${MAX_VIEWERS} viewer${n > 1 ? 's' : ''} connected${local ? ` (${local} on own copy)` : ''}`, 'good');
 }
 
 function peerErrorToast(e) {
@@ -954,7 +980,7 @@ async function tuneSender(v) {
   const sender = pc.getSenders().find((s) => s.track && s.track.kind === 'video');
   if (!sender) return;
   v.sender = sender;
-  const n = Math.max(1, Math.min(MAX_VIEWERS, openViewers().length));
+  const n = Math.max(1, Math.min(MAX_VIEWERS, streamingViewers().length));
   const q = QUALITY[qualityKey];
   const srcH = (sender.track && sender.track.getSettings && sender.track.getSettings().height) || el.player.videoHeight || 0;
   const apply = async (withPref) => {
@@ -1087,6 +1113,9 @@ function loadFile(file) {
   el.pattern.classList.add('hidden');
   el.drop.classList.add('hidden');
   el.nowPlaying.textContent = `${file.name} · ${(file.size / 1e9).toFixed(2)} GB`;
+  S.file = file;
+  S.fileInfo = { id: `${file.name}|${file.size}|${file.lastModified}`, name: file.name, size: file.size, type: file.type || '' };
+  send(fileInfoMsg());
   if (RISKY_EXT.test(file.name)) toast('Heads-up: ' + file.name.split('.').pop().toUpperCase() + ' files often fail in browsers. MP4 (H.264 + AAC) is safest.', 'warn', 8000);
   sendStatus();
   checkBattery();
@@ -1126,6 +1155,9 @@ function codecError(text, soft) {
     S.mode = 'idle';
     el.drop.classList.remove('hidden');
     el.nowPlaying.textContent = 'No movie loaded';
+    S.file = null;
+    S.fileInfo = null;
+    send(fileInfoMsg());
     setVideoTrack(S.canvasTrack);
     sendStatus();
   }
@@ -1143,6 +1175,14 @@ function hostState() {
 function sendStatus() {
   if (S.role !== 'host') return;
   send({ t: 'status', state: hostState(), by: S.lastActor || 'Host', title: S.mode === 'movie' ? S.title : '', time: el.player.currentTime || 0, dur: el.player.duration || 0 });
+  sendSync();
+}
+// Playback position for viewers watching their own copy
+function sendSync() {
+  if (S.role !== 'host' || S.mode !== 'movie' || !S.fileInfo) return;
+  const st = hostState();
+  const msg = { t: 'sync', id: S.fileInfo.id, time: el.player.currentTime || 0, paused: st !== 'playing' };
+  for (const v of openViewers()) if (v.local) connSend(v.conn, msg);
 }
 
 /* ----- Wake lock & battery ----- */
@@ -1182,6 +1222,7 @@ function startViewer(code) {
   S.hostPeer = ID_PREFIX + code;
   showApp('viewer');
   renderMics();
+  bindFileUi();
   el.start.classList.remove('hidden');
   showStatus('Connecting to host…');
   setConn('Connecting…', 'warn');
@@ -1240,7 +1281,7 @@ function connectToHost(force) {
   if (!force && S.conn && Date.now() - S.connStarted < CONNECT_GRACE_MS) return;
   if (S.conn) { const old = S.conn; S.conn = null; try { old.close(); } catch { /* ignore */ } }
   S.connStarted = Date.now();
-  const conn = S.peer.connect(S.hostPeer, { reliable: true, metadata: { clientId: CLIENT_ID } });
+  const conn = S.peer.connect(S.hostPeer, { reliable: true, metadata: { clientId: CLIENT_ID, local: !!S.local } });
   if (!conn) return;
   S.conn = conn;
   conn.on('data', (m) => onData(m, conn));
@@ -1359,7 +1400,8 @@ function onHostStatus(m) {
   S.hostState = m.state;
   el.playBtn.textContent = m.state === 'playing' || m.state === 'buffering' ? '⏸' : '▶';
   if (m.title !== undefined) document.title = m.title ? `${m.title} · Watch Together` : 'Watch Together';
-  if (!el.player.srcObject) { showStatus('Connecting to stream…'); return; }
+  if (S.local && (m.state === 'test' || m.state === 'idle')) exitLocal('The host left the movie, so you’re back on the stream.');
+  if (!el.player.srcObject && !S.local) { showStatus('Connecting to stream…'); return; }
   const by = !m.by || m.by === 'Host' ? 'host' : m.by === S.myName ? 'you' : m.by;
   const map = {
     idle: '', // the stream itself shows a "waiting" card
@@ -1370,6 +1412,370 @@ function onHostStatus(m) {
     test: '',
   };
   showStatus(map[m.state] ?? '');
+}
+
+/* ================= Movie file: download (original bytes) & watch own copy ================= */
+// Download: the host sends the original file over a dedicated peer-to-peer data
+// channel, in 64 KB pieces, with flow control. Chrome/Edge write straight to disk.
+// Own copy: each viewer plays their own file at original quality; the host sends
+// its position and the viewer corrects drift (small speed nudges, seeks if far off).
+const CHUNK = 64 * 1024;
+const READ_SIZE = 4 * 1024 * 1024;
+const MAX_BUFFERED = 8 * 1024 * 1024;
+const MEMORY_DL_LIMIT = 1024 * 1024 * 1024; // browsers without disk streaming: 1 GB max
+const fx = {
+  panel: $('#filePanel'), info: $('#fileInfo'), dlBtn: $('#dlBtn'), localBtn: $('#localBtn'),
+  localInput: $('#localInput'), prog: $('#dlProgress'), bar: $('#dlBar'), text: $('#dlText'),
+  cancel: $('#dlCancel'), state: $('#localState'), uploads: $('#uploads'),
+};
+const fmtBytes = (b) => (b >= 1e9 ? (b / 1e9).toFixed(2) + ' GB' : b >= 1e6 ? (b / 1e6).toFixed(0) + ' MB' : Math.round(b / 1e3) + ' KB');
+const fmtDur = (s) => (!isFinite(s) ? '…' : s >= 3600 ? `${Math.floor(s / 3600)}h ${Math.round((s % 3600) / 60)}m` : s >= 60 ? `${Math.round(s / 60)} min` : `${Math.round(s)} s`);
+
+/* ----- Host side ----- */
+S.uploads = new Map(); // viewerId -> { v, conn, sent, size, rate, lastBytes, lastT }
+
+function fileInfoMsg() {
+  return S.fileInfo ? { t: 'fileinfo', ...S.fileInfo } : { t: 'fileinfo', none: true };
+}
+
+function onFileConnection(conn) {
+  const md = conn.metadata || {};
+  const v = S.viewers.get(md.clientId);
+  if (!v) { conn.on('open', () => conn.close()); return; }
+  stopUpload(v.id);
+  conn.on('open', () => {
+    const dc = conn.dataChannel;
+    if (!S.file || !S.fileInfo || md.fileId !== S.fileInfo.id) {
+      try { dc.send(JSON.stringify({ err: 'changed' })); } catch { /* ignore */ }
+      setTimeout(() => conn.close(), 500);
+      return;
+    }
+    pumpFile(conn, v, Math.max(0, Math.min(Number(md.offset) || 0, S.file.size)));
+  });
+  conn.on('close', () => { const u = S.uploads.get(v.id); if (u && u.conn === conn) { S.uploads.delete(v.id); renderUploads(); } });
+  conn.on('error', (e) => console.warn('file conn error', v.name, e));
+}
+
+async function pumpFile(conn, v, offset) {
+  const file = S.file;
+  const dc = conn.dataChannel;
+  dc.bufferedAmountLowThreshold = 1024 * 1024;
+  const u = { v, conn, sent: offset, size: file.size, rate: 0, lastBytes: offset, lastT: Date.now() };
+  S.uploads.set(v.id, u);
+  if (offset === 0) addSys(`${v.name} started downloading the movie`);
+  renderUploads();
+  const alive = () => S.uploads.get(v.id) === u && dc.readyState === 'open' && S.file === file;
+  const drain = () => new Promise((resolve) => {
+    const done = () => { dc.removeEventListener('bufferedamountlow', done); clearTimeout(t); resolve(); };
+    const t = setTimeout(done, 1000);
+    dc.addEventListener('bufferedamountlow', done);
+  });
+  let pos = offset;
+  try {
+    while (pos < file.size && alive()) {
+      const buf = await file.slice(pos, Math.min(pos + READ_SIZE, file.size)).arrayBuffer();
+      for (let o = 0; o < buf.byteLength; o += CHUNK) {
+        while (dc.bufferedAmount > MAX_BUFFERED && alive()) await drain();
+        if (!alive()) break;
+        const len = Math.min(CHUNK, buf.byteLength - o);
+        dc.send(new Uint8Array(buf, o, len));
+        pos += len;
+        u.sent = pos;
+      }
+    }
+  } catch (e) {
+    console.warn('upload stopped', v.name, e);
+  }
+  if (S.file !== file && dc.readyState === 'open') {
+    try { dc.send(JSON.stringify({ err: 'changed' })); } catch { /* ignore */ }
+  }
+  if (pos >= file.size) addSys(`${v.name} finished downloading`);
+  // The viewer closes the channel once everything has arrived.
+}
+
+function stopUpload(viewerId) {
+  const u = S.uploads.get(viewerId);
+  if (!u) return;
+  S.uploads.delete(viewerId);
+  try { u.conn.close(); } catch { /* ignore */ }
+  renderUploads();
+}
+
+function renderUploads() {
+  if (!fx.uploads) return;
+  const now = Date.now();
+  const parts = [];
+  for (const u of S.uploads.values()) {
+    const dt = (now - u.lastT) / 1000;
+    if (dt >= 1) { u.rate = (u.sent - u.lastBytes) / dt; u.lastBytes = u.sent; u.lastT = now; }
+    const pct = Math.floor((u.sent / u.size) * 100);
+    parts.push(`${u.v.name} ${pct}%${u.rate ? ` · ${fmtBytes(u.rate)}/s` : ''}`);
+  }
+  fx.uploads.textContent = parts.length ? 'Sending file: ' + parts.join(', ') : '';
+}
+
+/* ----- Viewer side: download ----- */
+S.dl = null; // { info, writer, handle, chunks, received, pending, pendingBytes, chain, conn, done, file, cancelled }
+
+function onFileInfo(m) {
+  const prev = S.fileInfo;
+  S.fileInfo = m.none ? null : { id: m.id, name: m.name, size: m.size, type: m.type };
+  if (prev && (!S.fileInfo || prev.id !== S.fileInfo.id)) {
+    if (S.dl && !S.dl.done) { cancelDownload(); toast('The host changed the movie, so the download stopped.', 'warn'); }
+    if (S.local) exitLocal('The host loaded a different movie, so you’re back on the stream.');
+  }
+  renderFilePanel();
+}
+
+function renderFilePanel() {
+  if (S.role !== 'viewer') return;
+  const info = S.fileInfo;
+  const dl = S.dl && S.dl.info && info && S.dl.info.id === info.id ? S.dl : null;
+  fx.info.textContent = info ? `${info.name} · ${fmtBytes(info.size)}` : 'The host hasn’t loaded a movie yet';
+  fx.dlBtn.disabled = !info || !!(dl && !dl.done);
+  fx.dlBtn.textContent = dl && dl.done ? '✓ Downloaded' : dl ? '⬇ Downloading…' : '⬇ Download original';
+  if (dl && dl.done) fx.dlBtn.disabled = true;
+  fx.localBtn.disabled = !info && !S.local;
+  fx.localBtn.textContent = S.local ? '📡 Back to stream' : dl && dl.done && dl.file ? '▶ Watch downloaded copy' : '▶ Watch my copy';
+  fx.prog.classList.toggle('hidden', !(dl && !dl.done));
+  fx.state.classList.toggle('hidden', !S.local);
+  if (S.local) fx.state.textContent = `Playing your own copy at original quality, synced to the host.`;
+}
+
+async function startDownload() {
+  const info = S.fileInfo;
+  if (!info || (S.dl && S.dl.info.id === info.id && !S.dl.cancelled)) return;
+  if (!(S.conn && S.conn.open)) { toast('Not connected to the host', 'warn'); return; }
+  if (S.lastStats && S.lastStats.relay &&
+      !confirm(`You’re connected through the TURN relay. Downloading would send ${fmtBytes(info.size)} through it, which may use up your relay allowance. Continue?`)) return;
+  const dl = { info, received: 0, pending: [], pendingBytes: 0, chain: Promise.resolve(), started: Date.now(), rate: 0, lastBytes: 0, lastT: Date.now() };
+  if (window.showSaveFilePicker) {
+    try {
+      dl.handle = await window.showSaveFilePicker({ suggestedName: info.name });
+      dl.writer = await dl.handle.createWritable();
+    } catch (e) {
+      if (e && e.name !== 'AbortError') toast('Couldn’t open the file for saving: ' + e.message, 'error');
+      return;
+    }
+  } else if (info.size <= MEMORY_DL_LIMIT) {
+    dl.chunks = [];
+  } else {
+    showMsg('Download needs Chrome or Edge',
+      `<p>This movie is ${fmtBytes(info.size)}. Only Chrome and Edge on a computer can save a file that big as it arrives. This browser would have to hold all of it in memory.</p>` +
+      '<p>Open this room link in Chrome or Edge to download, or keep watching the stream here.</p>');
+    return;
+  }
+  S.dl = dl;
+  addSys('Download started. Keep this tab open until it finishes.');
+  openFileConn();
+  renderFilePanel();
+}
+
+function openFileConn() {
+  const dl = S.dl;
+  if (!dl || dl.done || dl.cancelled) return;
+  if (dl.conn) { const old = dl.conn; dl.conn = null; try { old.close(); } catch { /* ignore */ } }
+  const conn = S.peer.connect(S.hostPeer, {
+    reliable: true, serialization: 'raw',
+    metadata: { kind: 'file', clientId: CLIENT_ID, fileId: dl.info.id, offset: dl.received },
+  });
+  if (!conn) return;
+  dl.conn = conn;
+  dl.connAt = Date.now();
+  conn.on('data', (d) => onFileData(dl, d));
+  conn.on('close', () => {
+    if (dl.conn !== conn) return;
+    dl.conn = null;
+    if (!dl.done && !dl.cancelled) dl.retryAt = Date.now() + RETRY_MS; // resume from where it stopped
+  });
+  conn.on('error', (e) => console.warn('file conn error', e));
+}
+
+function onFileData(dl, d) {
+  if (dl !== S.dl || dl.cancelled || dl.done) return;
+  if (typeof d === 'string') {
+    let m = {};
+    try { m = JSON.parse(d); } catch { /* ignore */ }
+    if (m.err === 'changed') { cancelDownload(); toast('The host’s movie changed, so the download stopped.', 'warn'); }
+    return;
+  }
+  const u8 = d instanceof ArrayBuffer ? new Uint8Array(d) : new Uint8Array(d.buffer, d.byteOffset, d.byteLength);
+  dl.received += u8.byteLength;
+  if (dl.chunks) dl.chunks.push(u8);
+  else {
+    dl.pending.push(u8);
+    dl.pendingBytes += u8.byteLength;
+    if (dl.pendingBytes >= READ_SIZE) flushDl(dl);
+  }
+  if (dl.received >= dl.info.size) finishDownload(dl);
+}
+
+function flushDl(dl) {
+  if (!dl.writer || !dl.pending.length) return dl.chain;
+  const blob = new Blob(dl.pending);
+  dl.pending = [];
+  dl.pendingBytes = 0;
+  dl.chain = dl.chain.then(() => dl.writer.write(blob)).catch((e) => {
+    if (!dl.cancelled) { toast('Writing to disk failed: ' + e.message, 'error'); cancelDownload(); }
+  });
+  return dl.chain;
+}
+
+async function finishDownload(dl) {
+  dl.done = true;
+  try {
+    if (dl.writer) {
+      await flushDl(dl);
+      await dl.writer.close();
+      dl.file = await dl.handle.getFile();
+    } else {
+      const blob = new Blob(dl.chunks, { type: dl.info.type || 'video/mp4' });
+      dl.chunks = null;
+      dl.file = new File([blob], dl.info.name, { type: blob.type });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(dl.file);
+      a.download = dl.info.name;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    }
+    toast('Download complete ✓ You can now watch your own copy.', 'good', 8000);
+    addSys(`Downloaded ${dl.info.name}`);
+  } catch (e) {
+    toast('Couldn’t finish saving the file: ' + e.message, 'error');
+  }
+  if (dl.conn) { try { dl.conn.close(); } catch { /* ignore */ } }
+  renderFilePanel();
+}
+
+function cancelDownload() {
+  const dl = S.dl;
+  if (!dl) return;
+  dl.cancelled = true;
+  if (dl.conn) { try { dl.conn.close(); } catch { /* ignore */ } }
+  if (dl.writer) dl.writer.abort().catch(() => {});
+  S.dl = null;
+  renderFilePanel();
+}
+
+function tickDownload() {
+  const dl = S.dl;
+  if (!dl || dl.done || dl.cancelled) return;
+  const now = Date.now();
+  const dt = (now - dl.lastT) / 1000;
+  if (dt >= 1) {
+    const r = (dl.received - dl.lastBytes) / dt;
+    dl.rate = dl.rate ? dl.rate * 0.7 + r * 0.3 : r;
+    dl.lastBytes = dl.received; dl.lastT = now;
+  }
+  const pct = (dl.received / dl.info.size) * 100;
+  fx.bar.style.width = pct.toFixed(1) + '%';
+  const eta = dl.rate > 0 ? (dl.info.size - dl.received) / dl.rate : Infinity;
+  fx.text.textContent = dl.conn
+    ? `${pct.toFixed(1)}% · ${fmtBytes(dl.received)} of ${fmtBytes(dl.info.size)} · ${dl.rate ? fmtBytes(dl.rate) + '/s' : 'starting…'} · ${fmtDur(eta)} left`
+    : `${pct.toFixed(1)}% · paused, reconnecting…`;
+  // Resume after a drop, once the main connection to the host is back
+  if (!dl.conn && S.conn && S.conn.open && now >= (dl.retryAt || 0)) openFileConn();
+  // Channel opened but nothing arriving for a long time: reopen it
+  if (dl.conn && !dl.conn.open && now - dl.connAt > CONNECT_GRACE_MS * 2) openFileConn();
+}
+
+/* ----- Viewer side: watch own copy, synced ----- */
+async function enterLocal(file) {
+  const info = S.fileInfo;
+  if (!info || !file) return;
+  if (file.size !== info.size &&
+      !confirm(`This file (${fmtBytes(file.size)}) isn’t the same size as the host’s (${fmtBytes(info.size)}), so it may be a different version and drift out of sync. Use it anyway?`)) return;
+  closeMovieCall();
+  S.local = { file, url: URL.createObjectURL(file), id: info.id };
+  const p = el.player;
+  p.srcObject = null;
+  p.src = S.local.url;
+  applyVolume();
+  S.unlocked = true;
+  el.start.classList.add('hidden');
+  send({ t: 'localmode', on: true });
+  addSys('Watching your own copy at original quality');
+  p.addEventListener('error', onLocalError, { once: true });
+  renderFilePanel();
+}
+
+function onLocalError() {
+  if (!S.local) return;
+  exitLocal('This browser can’t play that file, so you’re back on the stream.');
+}
+
+function exitLocal(reason) {
+  if (!S.local) return;
+  const p = el.player;
+  p.removeEventListener('error', onLocalError);
+  p.pause();
+  p.playbackRate = 1;
+  p.removeAttribute('src');
+  p.load();
+  URL.revokeObjectURL(S.local.url);
+  S.local = null;
+  send({ t: 'localmode', on: false }); // host starts streaming to us again
+  if (reason) toast(reason, 'warn', 6000);
+  renderFilePanel();
+}
+
+function onSync(m) {
+  const p = el.player;
+  if (!S.local || m.id !== S.local.id || p.readyState < 1) return;
+  const lat = Math.min(S.dataRtt || 100, 1000) / 2000; // one-way delay estimate, seconds
+  if (m.paused) {
+    if (!p.paused) p.pause();
+    p.playbackRate = 1;
+    if (Math.abs(p.currentTime - m.time) > 0.3) p.currentTime = m.time;
+    return;
+  }
+  const target = m.time + lat;
+  if (p.paused) {
+    p.currentTime = target + 0.05;
+    p.play().catch(() => el.start.classList.remove('hidden'));
+    return;
+  }
+  const drift = p.currentTime - target;
+  const a = Math.abs(drift);
+  // Far off: jump. Close: nudge speed by 3–6% (pitch is preserved, barely noticeable).
+  if (a > 1.5) { p.currentTime = target + 0.1; p.playbackRate = 1; }
+  else if (a > 0.5) p.playbackRate = drift > 0 ? 0.94 : 1.06;
+  else if (a > 0.06) p.playbackRate = drift > 0 ? 0.97 : 1.03;
+  else p.playbackRate = 1;
+  S.lastDrift = drift;
+}
+
+function renderLocalStats() {
+  const p = el.player;
+  el.sType.textContent = 'Your own copy';
+  el.sRtt.textContent = S.dataRtt ? Math.round(S.dataRtt) + ' ms' : '—';
+  el.sRate.textContent = 'original';
+  el.sRes.textContent = p.videoWidth ? `${p.videoWidth}×${p.videoHeight}` : '—';
+  el.sFps.textContent = '—';
+  el.sLoss.textContent = S.lastDrift != null ? `sync ${Math.round(S.lastDrift * 1000)} ms` : '—';
+  el.badge.className = 'badge good';
+  el.badge.textContent = 'Original';
+  el.badge.title = 'Playing your own copy at original quality, synced to the host';
+}
+
+function bindFileUi() {
+  fx.dlBtn.onclick = startDownload;
+  fx.cancel.onclick = () => { if (confirm('Stop the download? The part already saved will be discarded.')) cancelDownload(); };
+  fx.localBtn.onclick = () => {
+    if (S.local) { exitLocal(); return; }
+    if (S.dl && S.dl.done && S.dl.file && S.fileInfo && S.dl.info.id === S.fileInfo.id) { enterLocal(S.dl.file); return; }
+    fx.localInput.click();
+  };
+  fx.localInput.onchange = () => {
+    const f = fx.localInput.files[0];
+    fx.localInput.value = '';
+    if (f) enterLocal(f);
+  };
+  setInterval(tickDownload, 500);
+  window.addEventListener('beforeunload', (e) => {
+    if (S.dl && !S.dl.done && !S.dl.cancelled) { e.preventDefault(); e.returnValue = ''; }
+  });
+  renderFilePanel();
 }
 
 boot();

@@ -87,6 +87,23 @@
             <option value="saver">Data saver (720p, 1.5 Mbps)</option>
           </select>
         </label>
+        <p id="uploads" class="muted small"></p>
+      </div>
+
+      <div id="filePanel" class="panel viewer-only">
+        <h3>Movie file</h3>
+        <p id="fileInfo" class="muted small">The host hasn’t loaded a movie yet</p>
+        <div class="row">
+          <button id="dlBtn" class="btn" disabled>⬇ Download original</button>
+          <button id="localBtn" class="btn" disabled>▶ Watch my copy</button>
+          <input id="localInput" type="file" accept="video/*,.mkv" hidden>
+        </div>
+        <div id="dlProgress" class="dl hidden">
+          <div class="bar"><span id="dlBar"></span></div>
+          <div class="row"><span id="dlText" class="small muted"></span><button id="dlCancel" class="btn small ghost">Cancel</button></div>
+        </div>
+        <p id="localState" class="small good-text hidden"></p>
+        <p class="muted small">Download saves the host’s original file (Chrome/Edge). “Watch my copy” plays your file at full quality, kept in sync with the host.</p>
       </div>
 
       <div class="panel">

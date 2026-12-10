@@ -181,3 +181,11 @@ dialog label input { display: block; width: 100%; margin-top: 4px; }
   flex: 1; background: var(--bg); color: var(--text); border: 1px solid var(--line);
   border-radius: 8px; padding: 6px 8px; font: inherit; font-size: 13px;
 }
+
+/* Movie file panel (viewer) */
+body.role-host .viewer-only { display: none !important; }
+.dl { margin-top: 10px; }
+.dl .bar { height: 8px; background: var(--bg); border: 1px solid var(--line); border-radius: 99px; overflow: hidden; }
+.dl .bar span { display: block; height: 100%; width: 0; background: var(--accent); transition: width .4s; }
+.dl .row { justify-content: space-between; margin-top: 6px; flex-wrap: nowrap; }
+.good-text { color: var(--good); }

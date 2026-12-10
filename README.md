@@ -18,3 +18,4 @@ Open `http://localhost:3000`, click **Create room**, copy link, open it in a sec
 - Direct connection fails? Add TURN credentials in ⚙︎ Settings on both sides.
 - Self-hosted signaling: edit `PEER_SERVER` in `app.js`.
 - Files: `index.html`, `style.css`, `app.js`.
+- Viewers can **download the original file** peer-to-peer (Chrome/Edge stream it to disk; resumes after drops) and **watch their own copy** at original quality, kept in sync with the host (drift corrected by small speed nudges).
