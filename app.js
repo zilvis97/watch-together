@@ -51,7 +51,7 @@ const el = {
   sRes: $('#sRes'), sFps: $('#sFps'), sLoss: $('#sLoss'),
   chatLog: $('#chatLog'), chatForm: $('#chatForm'), chatInput: $('#chatInput'), reactBar: $('#reactBar'),
   settings: $('#settings'), settingsForm: $('#settingsForm'), turnUrls: $('#turnUrls'), turnUser: $('#turnUser'), turnCred: $('#turnCred'),
-  turnSource: $('#turnSource'), turnPaste: $('#turnPaste'), turnPasteNote: $('#turnPasteNote'), toasts: $('#toasts'), resChip: $('#resChip'), sSrc: $('#sSrc'),
+  turnSource: $('#turnSource'), turnPaste: $('#turnPaste'), turnPasteNote: $('#turnPasteNote'), toasts: $('#toasts'), sLimit: $('#sLimit'), resChip: $('#resChip'), sSrc: $('#sSrc'),
 };
 
 function toast(text, kind = '', ms = 5000) {
@@ -261,6 +261,7 @@ function onData(m, conn, v) {
       connSend(conn, { t: 'pong', ts: m.ts });
       if (v) v.seen = Date.now();
       break;
+    case 'limit': if (!host) S.hostLimit = { reason: String(m.reason || 'none'), up: +m.up || null, at: Date.now() }; break;
     case 'pong': S.lastPong = Date.now(); S.dataRtt = Date.now() - m.ts; break;
     case 'chat': {
       const text = String(m.text || '').slice(0, 500);
@@ -544,6 +545,15 @@ async function readStats(pc, holder) {
     const lc = byId.get(pair.localCandidateId), rc = byId.get(pair.remoteCandidateId);
     s.relay = (lc && lc.candidateType === 'relay') || (rc && rc.candidateType === 'relay');
     if (pair.currentRoundTripTime != null) s.rtt = pair.currentRoundTripTime * 1000;
+    if (pair.availableOutgoingBitrate) s.upKbps = pair.availableOutgoingBitrate / 1000;
+  }
+  if (out) {
+    s.limit = out.qualityLimitationReason || 'none';
+    // Browsers only report a reason when they cut resolution; we keep resolution and
+    // let frame rate drop, so also judge from encode time and frame rate.
+    const pe = holder.prevEnc;
+    if (pe && out.framesEncoded > pe.frames) s.encMs = ((out.totalEncodeTime - pe.time) * 1000) / (out.framesEncoded - pe.frames);
+    holder.prevEnc = { frames: out.framesEncoded || 0, time: out.totalEncodeTime || 0 };
   }
   if (s.rtt == null && remIn && remIn.roundTripTime != null) s.rtt = remIn.roundTripTime * 1000;
   if (s.rtt == null && S.role === 'viewer' && S.dataRtt) s.rtt = S.dataRtt;
@@ -551,6 +561,10 @@ async function readStats(pc, holder) {
   const rtp = S.role === 'host' ? out : inb;
   if (rtp) {
     s.w = rtp.frameWidth; s.h = rtp.frameHeight; s.fps = rtp.framesPerSecond;
+    if (out && s.limit === 'none' && S.mode === 'movie' && !el.player.paused && s.fps != null && s.fps < 20) {
+      const srcFps = 24;
+      if (s.fps < srcFps * 0.8) s.limit = s.encMs > 25 ? 'cpu' : 'bandwidth';
+    }
     const bytes = S.role === 'host' ? rtp.bytesSent : rtp.bytesReceived;
     const prev = holder.prev;
     if (prev && prev.bytes != null && now > prev.t) s.kbps = ((bytes - prev.bytes) * 8) / (now - prev.t);
@@ -580,7 +594,10 @@ async function collectStats() {
   const rows = [];
   for (const v of streamingViewers()) {
     const s = await readStats(v.call && v.call.peerConnection, v);
-    if (s) rows.push({ v, s, q: quality(s) });
+    if (s) {
+      rows.push({ v, s, q: quality(s) });
+      connSend(v.conn, { t: 'limit', reason: s.limit, sent: s.w ? { w: s.w, h: s.h } : null, up: s.upKbps ? Math.round(s.upKbps) : null });
+    }
   }
   if (!rows.length) {
     const locals = openViewers().length;
@@ -621,24 +638,45 @@ function resLabel(w, h) {
   for (const [min, name] of [[2000, '4K'], [1300, '1440p'], [950, '1080p'], [650, '720p'], [500, '540p'], [420, '480p'], [320, '360p']]) if (v >= min) return name;
   return Math.round(v) + 'p';
 }
-function renderRes(recv, src) {
+const LIMIT_TEXT = {
+  bandwidth: ['upload limit', 'The connection is too slow for full quality: usually the host’s upload speed, sometimes your download or the relay.'],
+  cpu: ['host CPU', 'The host’s computer can’t encode full quality fast enough. Close other apps or plug the laptop in.'],
+  other: ['limited', 'The browser is limiting quality for another reason.'],
+};
+function limitInfo(s) {
+  if (S.role === 'host') return s && s.limit ? { reason: s.limit, up: s.upKbps } : null;
+  const h = S.hostLimit;
+  return h && Date.now() - h.at < 10000 ? h : null;
+}
+function renderLimit(info) {
+  const lt = info && LIMIT_TEXT[info.reason];
+  const up = info && info.up ? ` · est. upload ${fmtRate(info.up)}` : '';
+  el.sLimit.textContent = info ? (lt ? lt[0] : 'none') + up : '—';
+  return lt;
+}
+function renderRes(recv, src, s) {
+  const lt = renderLimit(limitInfo(s));
   const r = recv && resLabel(recv.w, recv.h), o = src && resLabel(src.w, src.h);
   el.sSrc.textContent = src ? `${src.w}×${src.h} (${o})` : '—';
   if (!r && !o) { el.resChip.classList.add('hidden'); return; }
   el.resChip.classList.remove('hidden');
   const lower = r && o && recv.w * recv.h < src.w * src.h * 0.9;
   el.resChip.className = 'badge ' + (lower ? 'ok' : r ? 'good' : 'none');
+  const fps = s && s.fps != null ? Math.round(s.fps) : null;
+  const choppy = fps != null && fps < 20 && (S.role === 'host' ? S.mode === 'movie' && !el.player.paused : S.hostState === 'playing');
+  if (choppy) el.resChip.className = 'badge ok';
+  const why = (choppy ? ` · ${fps} fps` : '') + ((lower || choppy) && lt ? ` · ${lt[0]}` : '');
   if (S.role === 'host') {
-    el.resChip.textContent = r && r !== o ? `${o} → sending ${r}` : o || r;
-    el.resChip.title = `Your file: ${src ? `${src.w}×${src.h}` : '?'}\nSent to viewer: ${recv ? `${recv.w}×${recv.h}` : '—'}`;
+    el.resChip.textContent = (r && r !== o ? `${o} → sending ${r}` : o || r) + why;
+    el.resChip.title = `Your file: ${src ? `${src.w}×${src.h}` : '?'}\nSent to viewer: ${recv ? `${recv.w}×${recv.h}` : '—'}` + ((lower || choppy) && lt ? '\n' + lt[1] : '');
   } else {
-    el.resChip.textContent = r && o && r !== o ? `${r} (host ${o})` : r || o;
+    el.resChip.textContent = (r && o && r !== o ? `${r} (host ${o})` : r || o) + why;
     el.resChip.title = `You receive: ${recv ? `${recv.w}×${recv.h}` : '—'}\nHost's file: ${src ? `${src.w}×${src.h}` : '?'}` +
-      (lower ? '\nLower than the source: the connection or the host’s Quality setting is limiting it.' : '');
+      (lower || choppy ? '\n' + (lt ? lt[1] : 'Lower than the source: the connection or the host’s Quality setting is limiting it.') : '');
   }
 }
 function renderStats(s, tip, who) {
-  renderRes(s && s.w ? { w: s.w, h: s.h } : null, S.role === 'host' ? sourceSize() : S.hostSrc);
+  renderRes(s && s.w ? { w: s.w, h: s.h } : null, S.role === 'host' ? sourceSize() : S.hostSrc, s);
   const dash = '—';
   el.sWho.textContent = who || dash;
   el.sType.textContent = s && s.relay != null ? (s.relay ? 'Relay (TURN)' : 'Direct') : dash;
@@ -891,6 +929,7 @@ function bindHostUi() {
   qSel.onchange = () => {
     qualityKey = qSel.value;
     try { localStorage.setItem('wt.quality', qualityKey); } catch { /* ignore */ }
+    if (S.mode === 'movie' && S.videoTrack) try { S.videoTrack.contentHint = qualityKey === 'saver' ? '' : 'detail'; } catch { /* ignore */ }
     retuneAll();
     toast(`Quality: ${QUALITY[qualityKey].label}`, 'good', 2500);
   };
@@ -1033,9 +1072,9 @@ function outgoingStream() {
 
 function setVideoTrack(track) {
   if (!track) return;
-  // Movie: no hint, so the encoder balances sharpness and smoothness instead of
-  // sacrificing resolution ('motion') whenever bandwidth dips.
-  try { track.contentHint = S.mode === 'movie' ? '' : S.mode === 'test' ? 'motion' : 'detail'; } catch { /* ignore */ }
+  // Movie: 'detail' tells the encoder to keep full resolution under pressure and
+  // drop frames instead (Data saver allows lower resolution to stay smooth).
+  try { track.contentHint = S.mode === 'movie' ? (qualityKey === 'saver' ? '' : 'detail') : S.mode === 'test' ? 'motion' : 'detail'; } catch { /* ignore */ }
   S.videoTrack = track;
   for (const v of S.viewers.values()) {
     if (!v.call || !v.call.peerConnection) continue;
@@ -1077,7 +1116,7 @@ async function tuneSender(v) {
     if (!p.encodings || !p.encodings.length) p.encodings = [{}];
     p.encodings[0].maxBitrate = Math.round(capFor(n));
     p.encodings[0].scaleResolutionDownBy = q.maxHeight && srcH > q.maxHeight ? srcH / q.maxHeight : 1;
-    if (withPref) p.degradationPreference = 'balanced';
+    if (withPref) p.degradationPreference = qualityKey === 'saver' ? 'balanced' : 'maintain-resolution';
     await sender.setParameters(p);
   };
   try { await apply(true); } catch {
