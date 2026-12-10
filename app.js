@@ -43,7 +43,7 @@ const el = {
   badge: $('#badge'), settingsBtn: $('#settingsBtn'),
   stage: $('#stage'), player: $('#player'), pattern: $('#pattern'), drop: $('#drop'),
   status: $('#status'), msg: $('#msg'), start: $('#start'), startBtn: $('#startBtn'), reactLayer: $('#reactLayer'),
-  playBtn: $('#playBtn'), time: $('#time'), seek: $('#seek'), muteBtn: $('#muteBtn'), vol: $('#vol'), fsBtn: $('#fsBtn'),
+  playBtn: $('#playBtn'), backBtn: $('#backBtn'), fwdBtn: $('#fwdBtn'), time: $('#time'), seek: $('#seek'), muteBtn: $('#muteBtn'), vol: $('#vol'), fsBtn: $('#fsBtn'),
   nowPlaying: $('#nowPlaying'), fileInput: $('#fileInput'), fileInput2: $('#fileInput2'),
   testBtn: $('#testBtn'), testBtn2: $('#testBtn2'),
   micBtn: $('#micBtn'), micMuteBtn: $('#micMuteBtn'), peerMic: $('#peerMic'),
@@ -305,6 +305,8 @@ function onData(m, conn, v) {
     case 'full': if (!host) onRoomFull(); break;
     case 'control':
       if (host && (m.a === 'play' || m.a === 'pause')) applyPlayPause(m.a, v.name, true);
+      else if (host && m.a === 'seek' && isFinite(m.time)) applySeek(+m.time, v.name);
+      else if (host && m.a === 'seekBy' && isFinite(m.d)) applySeek(el.player.currentTime + Math.max(-600, Math.min(600, +m.d)), v.name);
       break;
     case 'fileinfo': if (!host) onFileInfo(m); break;
     case 'sync': if (!host) onSync(m); break;
@@ -659,6 +661,12 @@ el.player.addEventListener('click', () => {
 });
 el.player.addEventListener('dblclick', () => { clearTimeout(clickTimer); toggleFs(); });
 el.playBtn.onclick = playPause;
+el.backBtn.onclick = () => skip(-10);
+el.fwdBtn.onclick = () => skip(10);
+function skip(d) {
+  if (S.role === 'host') seekBy(d);
+  else requestSeek({ a: 'seekBy', d });
+}
 function playPause() {
   if (S.role === 'host') togglePlay();
   else requestPlayPause();
@@ -668,8 +676,8 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'f' || e.key === 'F') toggleFs();
   else if (e.key === 'm' || e.key === 'M') el.muteBtn.click();
   else if (e.key === ' ' || e.key === 'k' || e.key === 'K') { e.preventDefault(); playPause(); }
-  else if (S.role === 'host' && e.key === 'ArrowRight') seekBy(10);
-  else if (S.role === 'host' && e.key === 'ArrowLeft') seekBy(-10);
+  else if (e.key === 'ArrowRight') skip(10);
+  else if (e.key === 'ArrowLeft') skip(-10);
 });
 
 /* ================= HOST ================= */
@@ -876,20 +884,9 @@ function bindHostUi() {
     if (f) loadFile(f); else if (S.mode !== 'idle') el.drop.classList.add('hidden');
   });
 
-  let seeking = false;
-  el.seek.addEventListener('input', () => {
-    seeking = true;
-    if (el.player.duration) el.time.textContent = `${fmtTime((el.seek.value / 1000) * el.player.duration)} / ${fmtTime(el.player.duration)}`;
-  });
-  el.seek.addEventListener('change', () => {
-    if (el.player.duration) el.player.currentTime = (el.seek.value / 1000) * el.player.duration;
-    seeking = false;
-  });
   el.player.addEventListener('timeupdate', () => {
-    if (S.mode !== 'movie' || seeking) return;
-    const d = el.player.duration || 0;
-    el.seek.value = d ? (el.player.currentTime / d) * 1000 : 0;
-    el.time.textContent = `${fmtTime(el.player.currentTime)} / ${fmtTime(d)}`;
+    if (S.mode !== 'movie') return;
+    renderTime(el.player.currentTime, el.player.duration || 0);
   });
 
   const p = el.player;
@@ -932,8 +929,55 @@ function applyPlayPause(action, who, fromViewer) {
 }
 function seekBy(d) {
   if (S.mode !== 'movie' || !el.player.duration) return;
-  el.player.currentTime = Math.max(0, Math.min(el.player.duration, el.player.currentTime + d));
+  applySeek(el.player.currentTime + d, 'Host');
 }
+// Jump for everyone. Repeated jumps (e.g. several +10 presses) are announced once.
+let seekNote = null;
+function applySeek(t, who) {
+  if (S.mode !== 'movie' || !el.player.duration) return;
+  const p = el.player;
+  p.currentTime = Math.max(0, Math.min(p.duration - 0.1, t));
+  S.lastActor = who;
+  clearTimeout(seekNote);
+  seekNote = setTimeout(() => {
+    const at = fmtTime(p.currentTime);
+    addSys(who === 'Host' ? `You jumped to ${at}` : `${who} jumped to ${at}`);
+    send({ t: 'sys', text: `${who} jumped to ${at}`, actor: who });
+  }, 900);
+}
+
+/* ----- Time bar (host and viewers) ----- */
+let seekDragging = false;
+function renderTime(t, d) {
+  if (seekDragging) return;
+  el.seek.value = d ? (t / d) * 1000 : 0;
+  el.time.textContent = `${fmtTime(t)} / ${fmtTime(d)}`;
+}
+// Viewer: host's position, extrapolated between status messages
+function viewerTime() {
+  const h = S.hostPos;
+  if (!h) return null;
+  const t = h.state === 'playing' ? h.time + (Date.now() - h.at) / 1000 : h.time;
+  return Math.min(t, h.dur || t);
+}
+el.seek.addEventListener('input', () => {
+  seekDragging = true;
+  const d = S.role === 'host' ? el.player.duration : S.hostPos && S.hostPos.dur;
+  if (d) el.time.textContent = `${fmtTime((el.seek.value / 1000) * d)} / ${fmtTime(d)}`;
+});
+el.seek.addEventListener('change', () => {
+  seekDragging = false;
+  const d = S.role === 'host' ? el.player.duration : S.hostPos && S.hostPos.dur;
+  if (!d) return;
+  const t = (el.seek.value / 1000) * d;
+  if (S.role === 'host') applySeek(t, 'Host');
+  else requestSeek({ a: 'seek', time: t });
+});
+setInterval(() => {
+  if (S.role !== 'viewer') return;
+  const t = viewerTime();
+  if (t != null && S.hostPos.dur) renderTime(t, S.hostPos.dur);
+}, 250);
 
 /* ----- Audio graph: host local volume independent of what viewers hear ----- */
 function initAudio() {
@@ -1416,9 +1460,26 @@ function requestPlayPause() {
   send({ t: 'control', a: S.hostState === 'playing' || S.hostState === 'buffering' ? 'pause' : 'play' });
 }
 
+function requestSeek(msg) {
+  if (!(S.conn && S.conn.open)) { toast('Not connected to the host', 'warn'); return; }
+  if (!S.hostPos || !S.hostPos.dur || !['playing', 'paused', 'buffering', 'ended'].includes(S.hostState)) {
+    toast('Nothing is playing yet. The host needs to load a movie.', 'warn');
+    return;
+  }
+  send({ t: 'control', ...msg });
+  // Show the jump right away; the host's next status confirms it
+  const cur = viewerTime() ?? 0;
+  const t = Math.max(0, Math.min(S.hostPos.dur, msg.a === 'seek' ? msg.time : cur + msg.d));
+  S.hostPos = { ...S.hostPos, time: t, at: Date.now() };
+  renderTime(t, S.hostPos.dur);
+}
+
 function onHostStatus(m) {
   if (S.role !== 'viewer') return;
   S.hostState = m.state;
+  S.hostPos = (m.state === 'idle' || m.state === 'test') ? null
+    : { time: +m.time || 0, dur: +m.dur || 0, state: m.state, at: Date.now() };
+  if (!S.hostPos) renderTime(0, 0);
   el.playBtn.textContent = m.state === 'playing' || m.state === 'buffering' ? '⏸' : '▶';
   if (m.title !== undefined) document.title = m.title ? `${m.title} · Watch Together` : 'Watch Together';
   if (S.local && (m.state === 'test' || m.state === 'idle')) exitLocal('The host left the movie, so you’re back on the stream.');

@@ -137,7 +137,6 @@ details.panel[open] summary::after { content: " ▾"; }
 .seek { flex: 1; accent-color: var(--accent); }
 .vol { width: 90px; accent-color: var(--accent); }
 .spacer { flex: 0; }
-body.role-viewer .spacer { flex: 1; }
 
 .react-layer { position: absolute; inset: 0; pointer-events: none; overflow: hidden; z-index: 4; }
 .floater { position: absolute; bottom: 60px; font-size: 40px; animation: floatUp 3s ease-out forwards; }
@@ -192,3 +191,4 @@ body.role-host .viewer-only { display: none !important; }
 
 .bad-text { color: var(--bad); }
 textarea { resize: vertical; font: 12px ui-monospace, monospace; }
+.ctl.skip { display: inline-flex; align-items: center; justify-content: center; padding: 0; }
