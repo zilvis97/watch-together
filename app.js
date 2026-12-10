@@ -51,7 +51,7 @@ const el = {
   sRes: $('#sRes'), sFps: $('#sFps'), sLoss: $('#sLoss'),
   chatLog: $('#chatLog'), chatForm: $('#chatForm'), chatInput: $('#chatInput'), reactBar: $('#reactBar'),
   settings: $('#settings'), settingsForm: $('#settingsForm'), turnUrls: $('#turnUrls'), turnUser: $('#turnUser'), turnCred: $('#turnCred'),
-  turnSource: $('#turnSource'), turnPaste: $('#turnPaste'), turnPasteNote: $('#turnPasteNote'), toasts: $('#toasts'),
+  turnSource: $('#turnSource'), turnPaste: $('#turnPaste'), turnPasteNote: $('#turnPasteNote'), toasts: $('#toasts'), resChip: $('#resChip'), sSrc: $('#sSrc'),
 };
 
 function toast(text, kind = '', ms = 5000) {
@@ -614,7 +614,31 @@ function quality(s) {
   return 'good';
 }
 
+// 1920×800 (widescreen movie) is still "1080p": judge by width too.
+function resLabel(w, h) {
+  if (!w || !h) return null;
+  const v = Math.max(h, (w * 9) / 16);
+  for (const [min, name] of [[2000, '4K'], [1300, '1440p'], [950, '1080p'], [650, '720p'], [500, '540p'], [420, '480p'], [320, '360p']]) if (v >= min) return name;
+  return Math.round(v) + 'p';
+}
+function renderRes(recv, src) {
+  const r = recv && resLabel(recv.w, recv.h), o = src && resLabel(src.w, src.h);
+  el.sSrc.textContent = src ? `${src.w}×${src.h} (${o})` : '—';
+  if (!r && !o) { el.resChip.classList.add('hidden'); return; }
+  el.resChip.classList.remove('hidden');
+  const lower = r && o && recv.w * recv.h < src.w * src.h * 0.9;
+  el.resChip.className = 'badge ' + (lower ? 'ok' : r ? 'good' : 'none');
+  if (S.role === 'host') {
+    el.resChip.textContent = r && r !== o ? `${o} → sending ${r}` : o || r;
+    el.resChip.title = `Your file: ${src ? `${src.w}×${src.h}` : '?'}\nSent to viewer: ${recv ? `${recv.w}×${recv.h}` : '—'}`;
+  } else {
+    el.resChip.textContent = r && o && r !== o ? `${r} (host ${o})` : r || o;
+    el.resChip.title = `You receive: ${recv ? `${recv.w}×${recv.h}` : '—'}\nHost's file: ${src ? `${src.w}×${src.h}` : '?'}` +
+      (lower ? '\nLower than the source: the connection or the host’s Quality setting is limiting it.' : '');
+  }
+}
 function renderStats(s, tip, who) {
+  renderRes(s && s.w ? { w: s.w, h: s.h } : null, S.role === 'host' ? sourceSize() : S.hostSrc);
   const dash = '—';
   el.sWho.textContent = who || dash;
   el.sType.textContent = s && s.relay != null ? (s.relay ? 'Relay (TURN)' : 'Direct') : dash;
@@ -1237,9 +1261,15 @@ function hostState() {
   if (p.seeking || (p.readyState < 3 && !p.paused)) return 'buffering';
   return p.paused ? 'paused' : 'playing';
 }
+function sourceSize() {
+  const p = el.player;
+  if (S.mode === 'movie' && p.videoWidth) return { w: p.videoWidth, h: p.videoHeight };
+  if (S.mode === 'test') return { w: el.pattern.width, h: el.pattern.height };
+  return null;
+}
 function sendStatus() {
   if (S.role !== 'host') return;
-  send({ t: 'status', state: hostState(), by: S.lastActor || 'Host', title: S.mode === 'movie' ? S.title : '', time: el.player.currentTime || 0, dur: el.player.duration || 0 });
+  send({ t: 'status', state: hostState(), by: S.lastActor || 'Host', title: S.mode === 'movie' ? S.title : '', time: el.player.currentTime || 0, dur: el.player.duration || 0, src: sourceSize() });
   sendSync();
 }
 // Playback position for viewers watching their own copy
@@ -1477,6 +1507,7 @@ function requestSeek(msg) {
 function onHostStatus(m) {
   if (S.role !== 'viewer') return;
   S.hostState = m.state;
+  S.hostSrc = m.src && m.src.w ? { w: +m.src.w, h: +m.src.h } : null;
   S.hostPos = (m.state === 'idle' || m.state === 'test') ? null
     : { time: +m.time || 0, dur: +m.dur || 0, state: m.state, at: Date.now() };
   if (!S.hostPos) renderTime(0, 0);
@@ -1833,6 +1864,7 @@ function renderLocalStats() {
   el.sRtt.textContent = S.dataRtt ? Math.round(S.dataRtt) + ' ms' : '—';
   el.sRate.textContent = 'original';
   el.sRes.textContent = p.videoWidth ? `${p.videoWidth}×${p.videoHeight}` : '—';
+  renderRes(p.videoWidth ? { w: p.videoWidth, h: p.videoHeight } : null, S.hostSrc);
   el.sFps.textContent = '—';
   el.sLoss.textContent = S.lastDrift != null ? `sync ${Math.round(S.lastDrift * 1000)} ms` : '—';
   el.badge.className = 'badge good';
