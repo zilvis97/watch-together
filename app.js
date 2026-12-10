@@ -51,7 +51,7 @@ const el = {
   sRes: $('#sRes'), sFps: $('#sFps'), sLoss: $('#sLoss'),
   chatLog: $('#chatLog'), chatForm: $('#chatForm'), chatInput: $('#chatInput'), reactBar: $('#reactBar'),
   settings: $('#settings'), settingsForm: $('#settingsForm'), turnUrls: $('#turnUrls'), turnUser: $('#turnUser'), turnCred: $('#turnCred'),
-  turnSource: $('#turnSource'), toasts: $('#toasts'),
+  turnSource: $('#turnSource'), turnPaste: $('#turnPaste'), turnPasteNote: $('#turnPasteNote'), toasts: $('#toasts'),
 };
 
 function toast(text, kind = '', ms = 5000) {
@@ -117,6 +117,7 @@ el.settingsBtn.onclick = () => {
   el.turnUrls.value = t.urls || '';
   el.turnUser.value = t.username || '';
   el.turnCred.value = t.credential || '';
+  el.turnPaste.value = ''; el.turnPasteNote.textContent = '';
   el.settings.showModal();
 };
 el.settings.addEventListener('close', () => {
@@ -132,6 +133,26 @@ el.settings.addEventListener('close', () => {
     stripTurnFromHash();
     location.reload();
   }
+});
+// Accepts Cloudflare's credentials response (both /generate and /generate-ice-servers
+// shapes) or any {urls, username, credential} object, and fills the fields.
+function parseTurnJson(text) {
+  let o; try { o = JSON.parse(text); } catch { return null; }
+  let list = o && o.iceServers ? o.iceServers : o;
+  if (!Array.isArray(list)) list = [list];
+  const srv = list.find((x) => x && x.username && x.credential && x.urls);
+  if (!srv) return null;
+  const urls = (Array.isArray(srv.urls) ? srv.urls : [srv.urls])
+    .filter((u) => /^turns?:/.test(u) && !/:53(\?|$)/.test(u)); // port 53 breaks some browsers
+  return urls.length ? { urls: urls.join(', '), username: srv.username, credential: srv.credential } : null;
+}
+el.turnPaste.addEventListener('input', () => {
+  const text = el.turnPaste.value.trim();
+  if (!text) { el.turnPasteNote.textContent = ''; return; }
+  const t = parseTurnJson(text);
+  if (!t) { el.turnPasteNote.textContent = 'Couldn’t read that. Paste the whole JSON output.'; el.turnPasteNote.className = 'small bad-text'; return; }
+  el.turnUrls.value = t.urls; el.turnUser.value = t.username; el.turnCred.value = t.credential;
+  el.turnPasteNote.textContent = 'Filled in. Click Save & reload.'; el.turnPasteNote.className = 'small good-text';
 });
 function stripTurnFromHash() {
   const h = new URLSearchParams(location.hash.slice(1));

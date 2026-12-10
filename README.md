@@ -19,3 +19,4 @@ Open `http://localhost:3000`, click **Create room**, copy link, open it in a sec
 - Self-hosted signaling: edit `PEER_SERVER` in `app.js`.
 - Files: `index.html`, `style.css`, `app.js`.
 - Viewers can **download the original file** peer-to-peer (Chrome/Edge stream it to disk; resumes after drops) and **watch their own copy** at original quality, kept in sync with the host (drift corrected by small speed nudges).
+- **Cloudflare TURN** (large free tier): create a TURN key in the Cloudflare dashboard (Realtime → TURN Server), then before each movie night run `tools/cloudflare-turn.ps1` (Windows) or `tools/cloudflare-turn.sh` (Mac/Linux). Paste the output into ⚙︎ Settings → Quick fill → Save & reload. The credentials are valid for 48 h.
