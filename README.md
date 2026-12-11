@@ -20,3 +20,6 @@ Open `http://localhost:3000`, click **Create room**, copy link, open it in a sec
 - Files: `index.html`, `style.css`, `app.js`.
 - Viewers can **download the original file** peer-to-peer (Chrome/Edge stream it to disk; resumes after drops) and **watch their own copy** at original quality, kept in sync with the host (drift corrected by small speed nudges).
 - **Cloudflare TURN** (large free tier): create a TURN key in the Cloudflare dashboard (Realtime → TURN Server), then before each movie night run `tools/cloudflare-turn.ps1` (Windows) or `tools/cloudflare-turn.sh` (Mac/Linux). Paste the output into ⚙︎ Settings → Quick fill → Save & reload. The credentials are valid for 48 h.
+- **Share a link** instead of a file (Dropbox, Google Drive, any direct .mp4/.webm URL): every viewer plays it straight from that server, synced. No host upload and no TURN traffic.
+- Stream prefers the **VP9** codec (sharper at the same bitrate) when both browsers support it.
+- **Host reload recovery**: the room code is kept, viewers reconnect, a link resumes automatically, and a local file resumes once the host picks it again.

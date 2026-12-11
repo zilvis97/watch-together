@@ -314,8 +314,8 @@ function onData(m, conn, v) {
     case 'localmode':
       if (host) {
         v.local = !!m.on;
-        if (v.local) { if (v.call) { try { v.call.close(); } catch { /* ignore */ } v.call = null; } addSys(`${v.name} is watching their own copy (original quality)`); }
-        else { callViewer(v); addSys(`${v.name} switched back to the stream`); }
+        if (v.local) { if (v.call) { try { v.call.close(); } catch { /* ignore */ } v.call = null; } if (!S.link) addSys(`${v.name} is watching their own copy (original quality)`); }
+        else if (!S.link) { callViewer(v); addSys(`${v.name} switched back to the stream`); }
         retuneAll();
         updateHostConn();
         sendSync();
@@ -483,7 +483,7 @@ function handleIncomingCall(call) {
     if (S.local) { call.close(); send({ t: 'localmode', on: true }); return; } // playing our own copy
     closeMovieCall();
     S.movieCall = call;
-    call.answer();
+    call.answer(undefined, { sdpTransform: preferVp9 });
     call.on('stream', (stream) => {
       el.player.srcObject = stream;
       el.player.muted = false;
@@ -561,6 +561,8 @@ async function readStats(pc, holder) {
   const rtp = S.role === 'host' ? out : inb;
   if (rtp) {
     s.w = rtp.frameWidth; s.h = rtp.frameHeight; s.fps = rtp.framesPerSecond;
+    const codec = rtp.codecId && byId.get(rtp.codecId);
+    if (codec && codec.mimeType) s.codec = codec.mimeType.replace(/^video\//, '');
     if (out && s.limit === 'none' && S.mode === 'movie' && !el.player.paused && s.fps != null && s.fps < 20) {
       const srcFps = 24;
       if (s.fps < srcFps * 0.8) s.limit = s.encMs > 25 ? 'cpu' : 'bandwidth';
@@ -601,7 +603,7 @@ async function collectStats() {
   }
   if (!rows.length) {
     const locals = openViewers().length;
-    renderStats(null, locals ? 'All viewers are watching their own copy' : 'No viewers yet');
+    renderStats(null, S.link ? 'Everyone plays the link directly' : locals ? 'All viewers are watching their own copy' : 'No viewers yet');
     return;
   }
   const rank = { poor: 3, ok: 2, good: 1 };
@@ -681,7 +683,7 @@ function renderStats(s, tip, who) {
   el.sWho.textContent = who || dash;
   el.sType.textContent = s && s.relay != null ? (s.relay ? 'Relay (TURN)' : 'Direct') : dash;
   el.sRtt.textContent = s && s.rtt != null ? Math.round(s.rtt) + ' ms' : dash;
-  el.sRate.textContent = s && s.kbps != null ? fmtRate(s.kbps) : dash;
+  el.sRate.textContent = s && s.kbps != null ? fmtRate(s.kbps) + (s.codec ? ` · ${s.codec}` : '') : dash;
   el.sRes.textContent = s && s.w ? `${s.w}×${s.h}` : dash;
   el.sFps.textContent = s && s.fps != null ? Math.round(s.fps) : dash;
   el.sLoss.textContent = s && s.loss != null ? s.loss.toFixed(1) + ' %' : dash;
@@ -696,7 +698,7 @@ el.badge.onclick = () => { el.statsPanel.open = !el.statsPanel.open; };
 let volume = 1, muted = false;
 function applyVolume() {
   const v = muted ? 0 : volume;
-  if (S.role === 'host') { if (S.localGain) S.localGain.gain.value = v; }
+  if (S.role === 'host' && S.srcNode) { S.localGain.gain.value = v; el.player.volume = 1; el.player.muted = false; }
   else { el.player.volume = volume; el.player.muted = muted; }
   el.muteBtn.textContent = muted || volume === 0 ? '🔇' : volume < 0.5 ? '🔉' : '🔊';
   el.vol.value = muted ? 0 : volume;
@@ -762,6 +764,7 @@ function startHost(code) {
   renderMics();
   S.pingTimer = setInterval(() => {
     sendStatus();
+    saveHostState();
     const now = Date.now();
     for (const v of [...S.viewers.values()]) {
       const stale = v.conn && v.conn.open ? now - v.seen > PEER_TIMEOUT_MS * 1.5 : now - v.joinedAt > CONNECT_GRACE_MS * 3;
@@ -771,13 +774,48 @@ function startHost(code) {
   }, PING_MS);
   S.statsTimer = setInterval(collectStats, STATS_MS);
   addSys(`Room created. Share the link with up to ${MAX_VIEWERS} friends.`);
+  restoreHostState();
 }
+
+/* ----- Host reload recovery: remember room, movie and position in this tab ----- */
+function saveHostState(override) {
+  if ((S.role !== 'host' || S.reloadingForLink) && !override) return;
+  let st = override;
+  if (!st) {
+    const p = el.player;
+    st = { mode: S.mode === 'movie' || S.resume ? 'movie' : 'idle', paused: true, time: 0 };
+    if (S.resume) Object.assign(st, { file: S.resume.file, time: S.resume.time });
+    else if (S.mode === 'movie') {
+      st.time = p.currentTime || 0;
+      st.paused = p.paused;
+      if (S.link) Object.assign(st, { link: S.link, linkName: S.fileInfo && S.fileInfo.name });
+      else if (S.fileInfo) st.file = { id: S.fileInfo.id, name: S.fileInfo.name, size: S.fileInfo.size };
+    }
+  }
+  try { sessionStorage.setItem('wt.host', JSON.stringify({ ...st, code: S.code, at: Date.now() })); } catch { /* ignore */ }
+}
+function restoreHostState() {
+  let st;
+  try { st = JSON.parse(sessionStorage.getItem('wt.host') || 'null'); } catch { return; }
+  if (!st || st.code !== S.code || st.mode !== 'movie') return;
+  if (st.link) {
+    loadLink(st.link, st.time);
+    toast(`Restored the link at ${fmtTime(st.time)}. Press play to continue.`, 'good', 7000);
+  } else if (st.file) {
+    S.resume = { file: st.file, time: st.time };
+    el.nowPlaying.textContent = `Load “${st.file.name}” again to continue at ${fmtTime(st.time)}`;
+    showMsg('Pick the movie again',
+      `<p>The page reloaded. Your viewers are still connected.</p><p>Click <b>Load movie</b> and pick <b>${st.file.name.replace(/[<>&]/g, '')}</b> to continue at <b>${fmtTime(st.time)}</b>.</p>`);
+    send(fileInfoMsg()); sendStatus();
+  }
+}
+window.addEventListener('pagehide', () => saveHostState());
 
 function openHostPeer() {
   const peer = makePeer(ID_PREFIX + S.code);
   S.peer = peer;
   setConn('Connecting to signaling…', 'warn');
-  peer.on('open', updateHostConn);
+  peer.on('open', () => { S.idRetries = 0; updateHostConn(); });
   peer.on('connection', onViewerConnection);
   peer.on('call', handleIncomingCall);
   peer.on('disconnected', () => {
@@ -787,7 +825,11 @@ function openHostPeer() {
   });
   peer.on('error', (e) => {
     console.warn('peer error', e.type, e);
-    if (e.type === 'unavailable-id') {
+    if (e.type === 'unavailable-id' && (S.idRetries = (S.idRetries || 0) + 1) <= 15) {
+      peer.destroy();
+      setConn('Reclaiming room ' + S.code + '…', 'warn');
+      setTimeout(openHostPeer, 2000);
+    } else if (e.type === 'unavailable-id') {
       peer.destroy();
       S.code = newCode();
       history.replaceState(null, '', '#host=' + S.code);
@@ -851,7 +893,7 @@ function onViewerConnection(conn) {
     } else {
       addSys(`${v.name} reconnected`);
     }
-    if (!v.local) callViewer(v);
+    if (!v.local && !S.link) callViewer(v);
     connSend(conn, fileInfoMsg());
     sendStatus();
     // Bring the newcomer up to date on who has a mic on
@@ -947,6 +989,11 @@ function bindHostUi() {
     if (f) loadFile(f); else if (S.mode !== 'idle') el.drop.classList.add('hidden');
   });
 
+  $('#linkForm').onsubmit = (e) => {
+    e.preventDefault();
+    const v = $('#linkInput').value.trim();
+    if (v) loadLink(v);
+  };
   el.player.addEventListener('timeupdate', () => {
     if (S.mode !== 'movie') return;
     renderTime(el.player.currentTime, el.player.duration || 0);
@@ -1047,15 +1094,22 @@ function initAudio() {
   if (S.ac) { resumeAudio(); return; }
   const AC = window.AudioContext || window.webkitAudioContext;
   const ac = new AC();
-  const src = ac.createMediaElementSource(el.player);
   const dest = ac.createMediaStreamDestination();
   const local = ac.createGain();
-  src.connect(dest);           // full volume to viewers
-  src.connect(local);          // host's own volume
   local.connect(ac.destination);
   S.ac = ac; S.dest = dest; S.localGain = local;
   applyVolume();
   resumeAudio();
+}
+// Route the player through Web Audio (needed to stream a file's sound). Done only
+// when a file is loaded: once attached, links without CORS would play silently.
+function attachPlayerAudio() {
+  initAudio();
+  if (S.srcNode) return;
+  S.srcNode = S.ac.createMediaElementSource(el.player);
+  S.srcNode.connect(S.dest);      // full volume to viewers
+  S.srcNode.connect(S.localGain); // host's own volume
+  applyVolume();
 }
 function resumeAudio() {
   if (S.ac && S.ac.state === 'suspended') S.ac.resume().catch(() => {});
@@ -1087,11 +1141,30 @@ function setVideoTrack(track) {
   }
 }
 
+// Prefer VP9 for the movie: ~30–40% sharper than the default VP8 at the same
+// bitrate. Both sides fall back to another codec if one of them lacks VP9.
+function preferVp9(sdp) {
+  const lines = sdp.split('\r\n');
+  const mi = lines.findIndex((l) => l.startsWith('m=video'));
+  if (mi < 0) return sdp;
+  let end = lines.findIndex((l, i) => i > mi && l.startsWith('m='));
+  if (end < 0) end = lines.length;
+  const sect = lines.slice(mi, end);
+  const vp9 = sect.map((l) => l.match(/^a=rtpmap:(\d+) VP9\/90000/)).filter(Boolean).map((m) => m[1]);
+  if (!vp9.length) return sdp;
+  const rtx = sect.map((l) => l.match(/^a=fmtp:(\d+) apt=(\d+)/)).filter((m) => m && vp9.includes(m[2])).map((m) => m[1]);
+  const first = [...vp9, ...rtx];
+  const parts = lines[mi].split(' ');
+  const pts = parts.slice(3);
+  lines[mi] = [...parts.slice(0, 3), ...first.filter((p) => pts.includes(p)), ...pts.filter((p) => !first.includes(p))].join(' ');
+  return lines.join('\r\n');
+}
+
 function callViewer(v) {
   if (!v || !v.conn || !v.conn.open) return;
   if (v.call) { try { v.call.close(); } catch { /* ignore */ } }
   resumeAudio();
-  const call = S.peer.call(v.peerId, outgoingStream(), { metadata: { kind: 'movie' } });
+  const call = S.peer.call(v.peerId, outgoingStream(), { metadata: { kind: 'movie' }, sdpTransform: preferVp9 });
   if (!call) return;
   v.call = call;
   v.prev = null;
@@ -1228,7 +1301,9 @@ function loadFile(file) {
     toast('That doesn’t look like a video file.', 'error');
     return;
   }
-  initAudio();
+  attachPlayerAudio();
+  S.link = null;
+  el.player.removeAttribute('crossorigin');
   if (S.mode === 'test') stopTestAudio();
   el.msg.classList.add('hidden');
   if (S.objectUrl) URL.revokeObjectURL(S.objectUrl);
@@ -1243,14 +1318,80 @@ function loadFile(file) {
   el.nowPlaying.textContent = `${file.name} · ${(file.size / 1e9).toFixed(2)} GB`;
   S.file = file;
   S.fileInfo = { id: `${file.name}|${file.size}|${file.lastModified}`, name: file.name, size: file.size, type: file.type || '' };
+  if (S.resume) {
+    const r = S.resume;
+    S.resume = null;
+    if (r.file.id === S.fileInfo.id) {
+      el.player.addEventListener('loadedmetadata', () => { el.player.currentTime = r.time; }, { once: true });
+      toast(`Continuing at ${fmtTime(r.time)}. Press play when ready.`, 'good', 6000);
+    }
+  }
   send(fileInfoMsg());
   if (RISKY_EXT.test(file.name)) toast('Heads-up: ' + file.name.split('.').pop().toUpperCase() + ' files often fail in browsers. MP4 (H.264 + AAC) is safest.', 'warn', 8000);
   sendStatus();
   checkBattery();
 }
 
+/* ----- Shared link: everyone plays the same URL directly (no stream, no TURN) ----- */
+function normalizeLink(raw) {
+  let u;
+  try { u = new URL(raw.trim()); } catch { return null; }
+  if (!/^https?:$/.test(u.protocol)) return null;
+  const host = u.hostname.replace(/^www\./, '');
+  if (/(^|\.)youtube\.com$|^youtu\.be$/.test(host)) return { error: 'YouTube links can’t be played this way yet.' };
+  if (/(^|\.)netflix\.com$/.test(host)) return { error: 'Netflix is copy-protected, so it can’t be shared here.' };
+  if (host === 'dropbox.com' || host === 'dl.dropbox.com') {
+    // Direct file host; supports seeking (range requests)
+    u.hostname = 'dl.dropboxusercontent.com';
+    u.searchParams.delete('dl'); u.searchParams.delete('raw');
+    return { url: u.toString(), name: decodeURIComponent(u.pathname.split('/').pop() || 'Dropbox video') };
+  }
+  if (host === 'drive.google.com' || host === 'docs.google.com') {
+    const id = (u.pathname.match(/\/d\/([\w-]{10,})/) || [])[1] || u.searchParams.get('id');
+    if (!id) return { error: 'Couldn’t find the file in that Google Drive link. Use Share → Copy link on the file itself.' };
+    return { url: `https://drive.usercontent.google.com/download?id=${id}&export=download&confirm=t`, name: 'Google Drive video', drive: true };
+  }
+  return { url: u.toString(), name: decodeURIComponent(u.pathname.split('/').pop() || u.hostname) };
+}
+
+function loadLink(raw, resumeAt) {
+  const n = normalizeLink(raw);
+  if (!n) { toast('That isn’t a valid link.', 'error'); return; }
+  if (n.error) { toast(n.error, 'error', 8000); return; }
+  if (S.srcNode) {
+    // The player is wired to Web Audio for file streaming; a link without CORS would
+    // be silent. Reload into a clean page that opens the link straight away.
+    saveHostState({ mode: 'movie', link: raw.trim(), linkName: n.name, time: 0, paused: true });
+    S.reloadingForLink = true;
+    location.reload();
+    return;
+  }
+  if (S.mode === 'test') stopTestAudio();
+  el.msg.classList.add('hidden');
+  if (S.objectUrl) { URL.revokeObjectURL(S.objectUrl); S.objectUrl = null; }
+  S.file = null;
+  S.link = n.url;
+  S.title = n.name.replace(/\.[^.]+$/, '');
+  S.mode = 'movie';
+  S.audioChecked = true; // can't inspect cross-origin audio
+  el.player.removeAttribute('crossorigin');
+  el.player.src = n.url;
+  if (resumeAt) el.player.addEventListener('loadedmetadata', () => { el.player.currentTime = resumeAt; }, { once: true });
+  el.player.classList.remove('hidden');
+  el.pattern.classList.add('hidden');
+  el.drop.classList.add('hidden');
+  el.nowPlaying.textContent = `Link: ${n.name}`;
+  S.fileInfo = { id: 'link|' + n.url, name: n.name, size: 0, type: '', link: n.url };
+  setVideoTrack(S.canvasTrack);
+  for (const v of openViewers()) if (v.call) { try { v.call.close(); } catch { /* ignore */ } v.call = null; }
+  send(fileInfoMsg());
+  sendStatus();
+  addSys('Playing a link: everyone streams it directly');
+  if (n.drive) toast('Google Drive: the file must be shared as “Anyone with the link”. Very large files may not play; Dropbox is more reliable.', 'warn', 9000);
+}
+
 function grabMovieTrack(force) {
-  if (S.mode !== 'movie') return;
+  if (S.mode !== 'movie' || S.link) return;
   const p = el.player;
   if (!S.capStream) {
     const cap = p.captureStream || p.mozCaptureStream;
@@ -1274,6 +1415,16 @@ function grabMovieTrack(force) {
 }
 
 function codecError(text, soft) {
+  if (S.link && !soft) {
+    showMsg('Can’t play this link',
+      '<p>The browser couldn’t play it. Check that:</p><ul><li>It’s a link to the video file itself (MP4 or WebM), not to a web page.</li>' +
+      '<li>Google Drive / Dropbox: the file is shared as “Anyone with the link”.</li><li>Very large Google Drive files often fail; try Dropbox.</li></ul>');
+    S.mode = 'idle'; S.link = null; S.fileInfo = null;
+    el.drop.classList.remove('hidden');
+    el.nowPlaying.textContent = 'No movie loaded';
+    send(fileInfoMsg()); sendStatus();
+    return;
+  }
   showMsg(soft ? 'No audio in this file' : 'Can’t play this file',
     `<p></p><p>Convert it to MP4 with AAC audio (fast, no quality loss for the video):</p>
      <pre>${FFMPEG_HINT}</pre>
@@ -1308,7 +1459,7 @@ function sourceSize() {
 }
 function sendStatus() {
   if (S.role !== 'host') return;
-  send({ t: 'status', state: hostState(), by: S.lastActor || 'Host', title: S.mode === 'movie' ? S.title : '', time: el.player.currentTime || 0, dur: el.player.duration || 0, src: sourceSize() });
+  send({ t: 'status', state: hostState(), by: S.lastActor || 'Host', title: S.mode === 'movie' ? S.title : '', time: el.player.currentTime || 0, dur: el.player.duration || 0, src: sourceSize(), resuming: S.resume ? S.resume.file.id : undefined });
   sendSync();
 }
 // Playback position for viewers watching their own copy
@@ -1442,6 +1593,7 @@ function onConnLost() {
   S.stuckShown = false;
   addSys('Connection to host lost, reconnecting…');
   setConn('Reconnecting…', 'warn');
+  if (S.local && !el.player.paused) el.player.pause(); // wait for the host's position
   showStatus('Reconnecting to host…');
   closeMovieCall();
   scheduleRetry();
@@ -1510,6 +1662,10 @@ function scheduleRetry() {
 }
 
 function tryPlayViewer() {
+  if (S.local) { // own copy / link: onSync starts it at the right time
+    if (S.hostState === 'playing') el.player.play().catch(() => el.start.classList.remove('hidden'));
+    return;
+  }
   if (!el.player.srcObject) return;
   el.player.play().then(() => el.start.classList.add('hidden')).catch(() => {
     el.start.classList.remove('hidden'); // autoplay blocked: keep the click-to-start overlay
@@ -1552,6 +1708,7 @@ function onHostStatus(m) {
   if (!S.hostPos) renderTime(0, 0);
   el.playBtn.textContent = m.state === 'playing' || m.state === 'buffering' ? '⏸' : '▶';
   if (m.title !== undefined) document.title = m.title ? `${m.title} · Watch Together` : 'Watch Together';
+  if (S.local && m.resuming === S.local.id) { if (!el.player.paused) el.player.pause(); showStatus('⏳ Host is reloading the movie…'); return; }
   if (S.local && (m.state === 'test' || m.state === 'idle')) exitLocal('The host left the movie, so you’re back on the stream.');
   if (!el.player.srcObject && !S.local) { showStatus('Connecting to stream…'); return; }
   const by = !m.by || m.by === 'Host' ? 'host' : m.by === S.myName ? 'you' : m.by;
@@ -1587,7 +1744,8 @@ const fmtDur = (s) => (!isFinite(s) ? '…' : s >= 3600 ? `${Math.floor(s / 3600
 S.uploads = new Map(); // viewerId -> { v, conn, sent, size, rate, lastBytes, lastT }
 
 function fileInfoMsg() {
-  return S.fileInfo ? { t: 'fileinfo', ...S.fileInfo } : { t: 'fileinfo', none: true };
+  if (S.fileInfo) return { t: 'fileinfo', ...S.fileInfo };
+  return S.resume ? { t: 'fileinfo', none: true, resuming: S.resume.file.id } : { t: 'fileinfo', none: true };
 }
 
 function onFileConnection(conn) {
@@ -1597,6 +1755,7 @@ function onFileConnection(conn) {
   stopUpload(v.id);
   conn.on('open', () => {
     const dc = conn.dataChannel;
+    if (S.resume && md.fileId === S.resume.file.id) { conn.close(); return; } // viewer retries
     if (!S.file || !S.fileInfo || md.fileId !== S.fileInfo.id) {
       try { dc.send(JSON.stringify({ err: 'changed' })); } catch { /* ignore */ }
       setTimeout(() => conn.close(), 500);
@@ -1671,17 +1830,47 @@ S.dl = null; // { info, writer, handle, chunks, received, pending, pendingBytes,
 
 function onFileInfo(m) {
   const prev = S.fileInfo;
-  S.fileInfo = m.none ? null : { id: m.id, name: m.name, size: m.size, type: m.type };
+  // Host reloaded and is waiting for the file again: keep everything as it is
+  if (m.none && m.resuming && prev && prev.id === m.resuming) { S.hostResuming = true; renderFilePanel(); return; }
+  S.hostResuming = false;
+  S.fileInfo = m.none ? null : { id: m.id, name: m.name, size: m.size, type: m.type, link: m.link || null };
   if (prev && (!S.fileInfo || prev.id !== S.fileInfo.id)) {
     if (S.dl && !S.dl.done) { cancelDownload(); toast('The host changed the movie, so the download stopped.', 'warn'); }
-    if (S.local) exitLocal('The host loaded a different movie, so you’re back on the stream.');
+    if (S.local) exitLocal(S.fileInfo && S.fileInfo.link ? null : 'The host loaded a different movie, so you’re back on the stream.');
   }
+  if (S.fileInfo && S.fileInfo.link && !(S.local && S.local.id === S.fileInfo.id)) enterLink();
   renderFilePanel();
+}
+
+// Host shared a link: play it directly, synced like an own copy
+function enterLink() {
+  const info = S.fileInfo;
+  if (!info || !info.link) return;
+  closeMovieCall();
+  S.local = { url: info.link, id: info.id, link: true };
+  const p = el.player;
+  p.srcObject = null;
+  p.src = info.link;
+  applyVolume();
+  send({ t: 'localmode', on: true });
+  p.addEventListener('error', onLocalError, { once: true });
+  if (!S.unlocked) el.start.classList.remove('hidden');
+  addSys('The host shared a link: playing it directly at full quality');
 }
 
 function renderFilePanel() {
   if (S.role !== 'viewer') return;
   const info = S.fileInfo;
+  const isLink = !!(info && info.link);
+  fx.dlBtn.classList.toggle('hidden', isLink);
+  fx.localBtn.classList.toggle('hidden', isLink);
+  if (isLink) {
+    fx.info.textContent = `Link: ${info.name}`;
+    fx.prog.classList.add('hidden');
+    fx.state.classList.toggle('hidden', !S.local);
+    fx.state.textContent = 'Playing the host’s link directly at full quality, synced to the host.';
+    return;
+  }
   const dl = S.dl && S.dl.info && info && S.dl.info.id === info.id ? S.dl : null;
   fx.info.textContent = info ? `${info.name} · ${fmtBytes(info.size)}` : 'The host hasn’t loaded a movie yet';
   fx.dlBtn.disabled = !info || !!(dl && !dl.done);
@@ -1692,6 +1881,7 @@ function renderFilePanel() {
   fx.prog.classList.toggle('hidden', !(dl && !dl.done));
   fx.state.classList.toggle('hidden', !S.local);
   if (S.local) fx.state.textContent = `Playing your own copy at original quality, synced to the host.`;
+  if (S.hostResuming) fx.info.textContent += ' · host is reconnecting';
 }
 
 async function startDownload() {
@@ -1834,7 +2024,7 @@ function tickDownload() {
 /* ----- Viewer side: watch own copy, synced ----- */
 async function enterLocal(file) {
   const info = S.fileInfo;
-  if (!info || !file) return;
+  if (!info || !file || info.link) return;
   if (file.size !== info.size &&
       !confirm(`This file (${fmtBytes(file.size)}) isn’t the same size as the host’s (${fmtBytes(info.size)}), so it may be a different version and drift out of sync. Use it anyway?`)) return;
   closeMovieCall();
@@ -1853,6 +2043,12 @@ async function enterLocal(file) {
 
 function onLocalError() {
   if (!S.local) return;
+  if (S.local.link) {
+    exitLocal();
+    showMsg('Can’t play the shared link', '<p>Your browser couldn’t load the host’s link. Ask the host to check it’s shared as “Anyone with the link”, or to try Dropbox.</p><p><button class="btn primary" id="retryLink">Try again</button></p>');
+    $('#retryLink').onclick = () => { el.msg.classList.add('hidden'); enterLink(); };
+    return;
+  }
   exitLocal('This browser can’t play that file, so you’re back on the stream.');
 }
 
@@ -1864,7 +2060,7 @@ function exitLocal(reason) {
   p.playbackRate = 1;
   p.removeAttribute('src');
   p.load();
-  URL.revokeObjectURL(S.local.url);
+  if (!S.local.link) URL.revokeObjectURL(S.local.url);
   S.local = null;
   send({ t: 'localmode', on: false }); // host starts streaming to us again
   if (reason) toast(reason, 'warn', 6000);
@@ -1899,7 +2095,7 @@ function onSync(m) {
 
 function renderLocalStats() {
   const p = el.player;
-  el.sType.textContent = 'Your own copy';
+  el.sType.textContent = S.local && S.local.link ? 'Direct from link' : 'Your own copy';
   el.sRtt.textContent = S.dataRtt ? Math.round(S.dataRtt) + ' ms' : '—';
   el.sRate.textContent = 'original';
   el.sRes.textContent = p.videoWidth ? `${p.videoWidth}×${p.videoHeight}` : '—';
@@ -1908,7 +2104,7 @@ function renderLocalStats() {
   el.sLoss.textContent = S.lastDrift != null ? `sync ${Math.round(S.lastDrift * 1000)} ms` : '—';
   el.badge.className = 'badge good';
   el.badge.textContent = 'Original';
-  el.badge.title = 'Playing your own copy at original quality, synced to the host';
+  el.badge.title = S.local && S.local.link ? 'Playing the host’s link directly at full quality' : 'Playing your own copy at original quality, synced to the host';
 }
 
 function bindFileUi() {

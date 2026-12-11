@@ -83,6 +83,11 @@
           <label class="btn">Load movie<input id="fileInput" type="file" accept="video/*,.mkv" hidden></label>
           <button id="testBtn" class="btn">Connection test</button>
         </div>
+        <form id="linkForm" class="row link-row">
+          <input id="linkInput" type="url" placeholder="…or paste a video link (Dropbox, Google Drive, .mp4)" autocomplete="off">
+          <button class="btn">Play link</button>
+        </form>
+        <p class="muted small">With a link, everyone plays it straight from Dropbox/Drive at full quality. Nothing goes through your upload or the TURN relay.</p>
         <label class="row quality">Quality
           <select id="qualitySel">
             <option value="high">High (up to 10 Mbps)</option>
