@@ -307,7 +307,7 @@ function onData(m, conn, v) {
     case 'control':
       if (host && (m.a === 'play' || m.a === 'pause')) applyPlayPause(m.a, v.name, true);
       else if (host && m.a === 'seek' && isFinite(m.time)) applySeek(+m.time, v.name);
-      else if (host && m.a === 'seekBy' && isFinite(m.d)) applySeek(el.player.currentTime + Math.max(-600, Math.min(600, +m.d)), v.name);
+      else if (host && m.a === 'seekBy' && isFinite(m.d)) applySeek(media().currentTime + Math.max(-600, Math.min(600, +m.d)), v.name);
       break;
     case 'fileinfo': if (!host) onFileInfo(m); break;
     case 'sync': if (!host) onSync(m); break;
@@ -563,7 +563,7 @@ async function readStats(pc, holder) {
     s.w = rtp.frameWidth; s.h = rtp.frameHeight; s.fps = rtp.framesPerSecond;
     const codec = rtp.codecId && byId.get(rtp.codecId);
     if (codec && codec.mimeType) s.codec = codec.mimeType.replace(/^video\//, '');
-    if (out && s.limit === 'none' && S.mode === 'movie' && !el.player.paused && s.fps != null && s.fps < 20) {
+    if (out && s.limit === 'none' && S.mode === 'movie' && !media().paused && s.fps != null && s.fps < 20) {
       const srcFps = 24;
       if (s.fps < srcFps * 0.8) s.limit = s.encMs > 25 ? 'cpu' : 'bandwidth';
     }
@@ -603,7 +603,7 @@ async function collectStats() {
   }
   if (!rows.length) {
     const locals = openViewers().length;
-    renderStats(null, S.link ? 'Everyone plays the link directly' : locals ? 'All viewers are watching their own copy' : 'No viewers yet');
+    renderStats(null, S.yt ? 'Everyone watches on YouTube directly' : S.link ? 'Everyone plays the link directly' : locals ? 'All viewers are watching their own copy' : 'No viewers yet');
     return;
   }
   const rank = { poor: 3, ok: 2, good: 1 };
@@ -626,7 +626,7 @@ const fmtRate = (kbps) => (kbps >= 1000 ? (kbps / 1000).toFixed(1) + ' Mbps' : M
 
 function quality(s) {
   if (!s || s.rtt == null) return null;
-  const active = S.role === 'host' ? (S.mode === 'test' || (S.mode === 'movie' && !el.player.paused)) : S.hostState === 'playing' || S.hostState === 'test';
+  const active = S.role === 'host' ? (S.mode === 'test' || (S.mode === 'movie' && !media().paused)) : S.hostState === 'playing' || S.hostState === 'test';
   const loss = s.loss || 0, rtt = s.rtt, fps = s.fps;
   if (rtt > 400 || loss > 8 || (active && fps != null && fps < 10)) return 'poor';
   if (rtt > 150 || loss > 2 || (active && fps != null && fps < 20)) return 'ok';
@@ -665,7 +665,7 @@ function renderRes(recv, src, s) {
   const lower = r && o && recv.w * recv.h < src.w * src.h * 0.9;
   el.resChip.className = 'badge ' + (lower ? 'ok' : r ? 'good' : 'none');
   const fps = s && s.fps != null ? Math.round(s.fps) : null;
-  const choppy = fps != null && fps < 20 && (S.role === 'host' ? S.mode === 'movie' && !el.player.paused : S.hostState === 'playing');
+  const choppy = fps != null && fps < 20 && (S.role === 'host' ? S.mode === 'movie' && !media().paused : S.hostState === 'playing');
   if (choppy) el.resChip.className = 'badge ok';
   const why = (choppy ? ` · ${fps} fps` : '') + ((lower || choppy) && lt ? ` · ${lt[0]}` : '');
   if (S.role === 'host') {
@@ -698,7 +698,8 @@ el.badge.onclick = () => { el.statsPanel.open = !el.statsPanel.open; };
 let volume = 1, muted = false;
 function applyVolume() {
   const v = muted ? 0 : volume;
-  if (S.role === 'host' && S.srcNode) { S.localGain.gain.value = v; el.player.volume = 1; el.player.muted = false; }
+  if (ytActive()) { S.ytPlayer.setVolume(Math.round(volume * 100)); if (muted) S.ytPlayer.mute(); else S.ytPlayer.unMute(); }
+  else if (S.role === 'host' && S.srcNode) { S.localGain.gain.value = v; el.player.volume = 1; el.player.muted = false; }
   else { el.player.volume = volume; el.player.muted = muted; }
   el.muteBtn.textContent = muted || volume === 0 ? '🔇' : volume < 0.5 ? '🔉' : '🔊';
   el.vol.value = muted ? 0 : volume;
@@ -719,11 +720,13 @@ el.stage.addEventListener('mousemove', () => {
 // Single click = play/pause (anyone), double click = fullscreen. Delay the single
 // click so a double click doesn't also toggle playback twice.
 let clickTimer;
-el.player.addEventListener('click', () => {
-  clearTimeout(clickTimer);
-  clickTimer = setTimeout(playPause, 250);
-});
-el.player.addEventListener('dblclick', () => { clearTimeout(clickTimer); toggleFs(); });
+for (const t of [el.player, $('#ytShield')]) {
+  t.addEventListener('click', () => {
+    clearTimeout(clickTimer);
+    clickTimer = setTimeout(playPause, 250);
+  });
+  t.addEventListener('dblclick', () => { clearTimeout(clickTimer); toggleFs(); });
+}
 el.playBtn.onclick = playPause;
 el.backBtn.onclick = () => skip(-10);
 el.fwdBtn.onclick = () => skip(10);
@@ -782,13 +785,14 @@ function saveHostState(override) {
   if ((S.role !== 'host' || S.reloadingForLink) && !override) return;
   let st = override;
   if (!st) {
-    const p = el.player;
+    const p = media();
     st = { mode: S.mode === 'movie' || S.resume ? 'movie' : 'idle', paused: true, time: 0 };
     if (S.resume) Object.assign(st, { file: S.resume.file, time: S.resume.time });
     else if (S.mode === 'movie') {
       st.time = p.currentTime || 0;
       st.paused = p.paused;
-      if (S.link) Object.assign(st, { link: S.link, linkName: S.fileInfo && S.fileInfo.name });
+      if (S.yt) st.yt = S.yt;
+      else if (S.link) Object.assign(st, { link: S.link, linkName: S.fileInfo && S.fileInfo.name });
       else if (S.fileInfo) st.file = { id: S.fileInfo.id, name: S.fileInfo.name, size: S.fileInfo.size };
     }
   }
@@ -798,7 +802,10 @@ function restoreHostState() {
   let st;
   try { st = JSON.parse(sessionStorage.getItem('wt.host') || 'null'); } catch { return; }
   if (!st || st.code !== S.code || st.mode !== 'movie') return;
-  if (st.link) {
+  if (st.yt) {
+    loadYouTube(st.yt, st.time);
+    toast(`Restored the YouTube video at ${fmtTime(st.time)}. Press play to continue.`, 'good', 7000);
+  } else if (st.link) {
     loadLink(st.link, st.time);
     toast(`Restored the link at ${fmtTime(st.time)}. Press play to continue.`, 'good', 7000);
   } else if (st.file) {
@@ -1019,13 +1026,13 @@ function bindHostUi() {
 
 function togglePlay() {
   if (S.mode !== 'movie') return;
-  applyPlayPause(el.player.paused ? 'play' : 'pause', 'Host');
+  applyPlayPause(media().paused ? 'play' : 'pause', 'Host');
 }
 
 // Apply a play/pause from the host or a viewer, and tell everyone who did it.
 function applyPlayPause(action, who, fromViewer) {
   if (S.mode !== 'movie') return;
-  const p = el.player;
+  const p = media();
   if (action === 'pause' && p.paused) return;
   if (action === 'play' && !p.paused) return;
   S.lastActor = who;
@@ -1038,14 +1045,14 @@ function applyPlayPause(action, who, fromViewer) {
   send({ t: 'sys', text: `${who} ${verb}`, actor: who });
 }
 function seekBy(d) {
-  if (S.mode !== 'movie' || !el.player.duration) return;
-  applySeek(el.player.currentTime + d, 'Host');
+  if (S.mode !== 'movie' || !media().duration) return;
+  applySeek(media().currentTime + d, 'Host');
 }
 // Jump for everyone. Repeated jumps (e.g. several +10 presses) are announced once.
 let seekNote = null;
 function applySeek(t, who) {
-  if (S.mode !== 'movie' || !el.player.duration) return;
-  const p = el.player;
+  if (S.mode !== 'movie' || !media().duration) return;
+  const p = media();
   p.currentTime = Math.max(0, Math.min(p.duration - 0.1, t));
   S.lastActor = who;
   clearTimeout(seekNote);
@@ -1072,12 +1079,12 @@ function viewerTime() {
 }
 el.seek.addEventListener('input', () => {
   seekDragging = true;
-  const d = S.role === 'host' ? el.player.duration : S.hostPos && S.hostPos.dur;
+  const d = S.role === 'host' ? media().duration : S.hostPos && S.hostPos.dur;
   if (d) el.time.textContent = `${fmtTime((el.seek.value / 1000) * d)} / ${fmtTime(d)}`;
 });
 el.seek.addEventListener('change', () => {
   seekDragging = false;
-  const d = S.role === 'host' ? el.player.duration : S.hostPos && S.hostPos.dur;
+  const d = S.role === 'host' ? media().duration : S.hostPos && S.hostPos.dur;
   if (!d) return;
   const t = (el.seek.value / 1000) * d;
   if (S.role === 'host') applySeek(t, 'Host');
@@ -1242,7 +1249,8 @@ function initCanvas() {
 
 function startTest() {
   initAudio();
-  if (S.mode === 'movie' && !el.player.paused) el.player.pause();
+  if (S.mode === 'movie' && !media().paused) media().pause();
+  $('#ytBox').classList.add('hidden');
   S.prevMode = S.mode;
   S.mode = 'test';
   S.testEnd = Date.now() + TEST_SECONDS * 1000;
@@ -1280,11 +1288,11 @@ function stopTestAudio() {
 function stopTest() {
   if (S.mode !== 'test') return;
   stopTestAudio();
-  if (el.player.src && S.prevMode === 'movie') {
+  if ((el.player.src || S.yt) && S.prevMode === 'movie') {
     S.mode = 'movie';
     el.pattern.classList.add('hidden');
-    el.player.classList.remove('hidden');
-    grabMovieTrack(true);
+    if (S.yt) $('#ytBox').classList.remove('hidden');
+    else { el.player.classList.remove('hidden'); grabMovieTrack(true); }
   } else {
     S.mode = 'idle';
     el.drop.classList.remove('hidden');
@@ -1302,6 +1310,7 @@ function loadFile(file) {
     return;
   }
   attachPlayerAudio();
+  leaveYouTube();
   S.link = null;
   el.player.removeAttribute('crossorigin');
   if (S.mode === 'test') stopTestAudio();
@@ -1338,7 +1347,10 @@ function normalizeLink(raw) {
   try { u = new URL(raw.trim()); } catch { return null; }
   if (!/^https?:$/.test(u.protocol)) return null;
   const host = u.hostname.replace(/^www\./, '');
-  if (/(^|\.)youtube\.com$|^youtu\.be$/.test(host)) return { error: 'YouTube links can’t be played this way yet.' };
+  if (/(^|\.)youtube(-nocookie)?\.com$|^youtu\.be$/.test(host)) {
+    const id = host === 'youtu.be' ? u.pathname.slice(1) : u.searchParams.get('v') || (u.pathname.match(/\/(?:shorts|embed|live|v)\/([\w-]{11})/) || [])[1];
+    return id && /^[\w-]{11}$/.test(id.slice(0, 11)) ? { yt: id.slice(0, 11) } : { error: 'Couldn’t find the video in that YouTube link.' };
+  }
   if (/(^|\.)netflix\.com$/.test(host)) return { error: 'Netflix is copy-protected, so it can’t be shared here.' };
   if (host === 'dropbox.com' || host === 'dl.dropbox.com') {
     // Direct file host; supports seeking (range requests)
@@ -1358,6 +1370,8 @@ function loadLink(raw, resumeAt) {
   const n = normalizeLink(raw);
   if (!n) { toast('That isn’t a valid link.', 'error'); return; }
   if (n.error) { toast(n.error, 'error', 8000); return; }
+  if (n.yt) { loadYouTube(n.yt, resumeAt); return; }
+  leaveYouTube();
   if (S.srcNode) {
     // The player is wired to Web Audio for file streaming; a link without CORS would
     // be silent. Reload into a clean page that opens the link straight away.
@@ -1446,12 +1460,13 @@ function codecError(text, soft) {
 function hostState() {
   if (S.mode === 'test') return 'test';
   if (S.mode !== 'movie') return 'idle';
-  const p = el.player;
+  const p = media();
   if (p.ended) return 'ended';
   if (p.seeking || (p.readyState < 3 && !p.paused)) return 'buffering';
   return p.paused ? 'paused' : 'playing';
 }
 function sourceSize() {
+  if (S.yt) return null;
   const p = el.player;
   if (S.mode === 'movie' && p.videoWidth) return { w: p.videoWidth, h: p.videoHeight };
   if (S.mode === 'test') return { w: el.pattern.width, h: el.pattern.height };
@@ -1459,20 +1474,20 @@ function sourceSize() {
 }
 function sendStatus() {
   if (S.role !== 'host') return;
-  send({ t: 'status', state: hostState(), by: S.lastActor || 'Host', title: S.mode === 'movie' ? S.title : '', time: el.player.currentTime || 0, dur: el.player.duration || 0, src: sourceSize(), resuming: S.resume ? S.resume.file.id : undefined });
+  send({ t: 'status', state: hostState(), by: S.lastActor || 'Host', title: S.mode === 'movie' ? S.title : '', time: media().currentTime || 0, dur: media().duration || 0, src: sourceSize(), resuming: S.resume ? S.resume.file.id : undefined });
   sendSync();
 }
 // Playback position for viewers watching their own copy
 function sendSync() {
   if (S.role !== 'host' || S.mode !== 'movie' || !S.fileInfo) return;
   const st = hostState();
-  const msg = { t: 'sync', id: S.fileInfo.id, time: el.player.currentTime || 0, paused: st !== 'playing' };
+  const msg = { t: 'sync', id: S.fileInfo.id, time: media().currentTime || 0, paused: st !== 'playing' };
   for (const v of openViewers()) if (v.local) connSend(v.conn, msg);
 }
 
 /* ----- Wake lock & battery ----- */
 async function updateWake() {
-  const want = S.mode === 'test' || (S.mode === 'movie' && !el.player.paused);
+  const want = S.mode === 'test' || (S.mode === 'movie' && !media().paused);
   if (want && !S.wakeLock && 'wakeLock' in navigator && document.visibilityState === 'visible') {
     try {
       S.wakeLock = await navigator.wakeLock.request('screen');
@@ -1593,7 +1608,7 @@ function onConnLost() {
   S.stuckShown = false;
   addSys('Connection to host lost, reconnecting…');
   setConn('Reconnecting…', 'warn');
-  if (S.local && !el.player.paused) el.player.pause(); // wait for the host's position
+  if (S.local && !media().paused) media().pause(); // wait for the host's position
   showStatus('Reconnecting to host…');
   closeMovieCall();
   scheduleRetry();
@@ -1663,11 +1678,11 @@ function scheduleRetry() {
 
 function tryPlayViewer() {
   if (S.local) { // own copy / link: onSync starts it at the right time
-    if (S.hostState === 'playing') el.player.play().catch(() => el.start.classList.remove('hidden'));
+    if (S.hostState === 'playing') media().play().catch(() => el.start.classList.remove('hidden'));
     return;
   }
-  if (!el.player.srcObject) return;
-  el.player.play().then(() => el.start.classList.add('hidden')).catch(() => {
+  if (!media().srcObject) return;
+  media().play().then(() => el.start.classList.add('hidden')).catch(() => {
     el.start.classList.remove('hidden'); // autoplay blocked: keep the click-to-start overlay
   });
 }
@@ -1708,7 +1723,7 @@ function onHostStatus(m) {
   if (!S.hostPos) renderTime(0, 0);
   el.playBtn.textContent = m.state === 'playing' || m.state === 'buffering' ? '⏸' : '▶';
   if (m.title !== undefined) document.title = m.title ? `${m.title} · Watch Together` : 'Watch Together';
-  if (S.local && m.resuming === S.local.id) { if (!el.player.paused) el.player.pause(); showStatus('⏳ Host is reloading the movie…'); return; }
+  if (S.local && m.resuming === S.local.id) { if (!media().paused) media().pause(); showStatus('⏳ Host is reloading the movie…'); return; }
   if (S.local && (m.state === 'test' || m.state === 'idle')) exitLocal('The host left the movie, so you’re back on the stream.');
   if (!el.player.srcObject && !S.local) { showStatus('Connecting to stream…'); return; }
   const by = !m.by || m.by === 'Host' ? 'host' : m.by === S.myName ? 'you' : m.by;
@@ -1721,6 +1736,149 @@ function onHostStatus(m) {
     test: '',
   };
   showStatus(map[m.state] ?? '');
+}
+
+/* ================= YouTube: everyone embeds the same video, host keeps time ================= */
+let ytApi = null;
+function loadYtApi() {
+  if (ytApi) return ytApi;
+  ytApi = new Promise((res, rej) => {
+    if (window.YT && window.YT.Player) { res(); return; }
+    const prev = window.onYouTubeIframeAPIReady;
+    window.onYouTubeIframeAPIReady = () => { if (prev) prev(); res(); };
+    const sc = document.createElement('script');
+    sc.src = 'https://www.youtube.com/iframe_api';
+    sc.onerror = () => { ytApi = null; rej(new Error('Couldn’t load YouTube. Check your connection or ad blocker.')); };
+    document.head.appendChild(sc);
+  });
+  return ytApi;
+}
+const ytState = () => (S.ytReady && S.ytPlayer && S.ytPlayer.getPlayerState ? S.ytPlayer.getPlayerState() : -1);
+function ytActive() { return !!(S.ytReady && S.ytPlayer && (S.role === 'host' ? S.yt : S.local && S.local.yt)); }
+// The same shape as a <video> element, so sync and controls work unchanged
+const ytMedia = {
+  get currentTime() { return S.ytPlayer.getCurrentTime() || 0; },
+  set currentTime(t) { S.ytPlayer.seekTo(Math.max(0, t), true); S.ytSeekAt = Date.now(); },
+  get duration() { return S.ytPlayer.getDuration() || NaN; },
+  get paused() { const st = ytState(); return st !== 1 && st !== 3; },
+  get ended() { return ytState() === 0; },
+  seeking: false,
+  get readyState() { return ytState() === 3 ? 2 : 4; },
+  play() { S.ytPlayer.playVideo(); return Promise.resolve(); },
+  pause() { S.ytPlayer.pauseVideo(); },
+  playbackRate: 1, videoWidth: 0, videoHeight: 0,
+};
+function media() { return ytActive() ? ytMedia : el.player; }
+
+async function mountYt(id, startAt) {
+  await loadYtApi();
+  unmountYt();
+  el.player.pause();
+  el.player.classList.add('hidden');
+  el.pattern.classList.add('hidden');
+  const box = $('#ytBox');
+  box.innerHTML = '<div id="ytFrame"></div>';
+  box.classList.remove('hidden');
+  $('#ytShield').classList.remove('hidden');
+  await new Promise((res) => {
+    S.ytPlayer = new YT.Player('ytFrame', {
+      videoId: id, width: '100%', height: '100%',
+      playerVars: { controls: 0, disablekb: 1, rel: 0, playsinline: 1, iv_load_policy: 3, fs: 0, start: Math.floor(startAt || 0) },
+      events: {
+        onReady: () => { S.ytReady = true; applyVolume(); res(); },
+        onStateChange: onYtState,
+        onError: onYtError,
+      },
+    });
+  });
+}
+function unmountYt() {
+  if (S.ytPlayer) { try { S.ytPlayer.destroy(); } catch { /* ignore */ } }
+  S.ytPlayer = null; S.ytReady = false;
+  $('#ytBox').innerHTML = '';
+  $('#ytBox').classList.add('hidden');
+  $('#ytShield').classList.add('hidden');
+  el.player.classList.remove('hidden');
+}
+function onYtState(e) {
+  const playing = e.data === 1 || e.data === 3;
+  if (S.role === 'host') {
+    el.playBtn.textContent = playing ? '⏸' : '▶';
+    sendStatus(); updateWake();
+  } else if (playing) {
+    el.start.classList.add('hidden');
+  }
+}
+function onYtError(e) {
+  const why = { 2: 'That YouTube link looks broken.', 5: 'YouTube couldn’t play this video in the browser.', 100: 'The video was removed or is private.', 101: 'The owner doesn’t allow this video to be played on other sites.', 150: 'The owner doesn’t allow this video to be played on other sites.' }[e.data] || 'YouTube couldn’t play this video.';
+  if (S.role === 'host') {
+    showMsg('Can’t play this YouTube video', `<p>${why}</p><p class="small muted">Many movies and music videos block embedding. Try another video.</p>`);
+    leaveYouTube(true);
+  } else {
+    showMsg('Can’t play the YouTube video', `<p>${why}</p>`);
+  }
+}
+// Viewer: start playback, and ask for a click if the browser blocks autoplay
+function ytWantPlay(target) {
+  ytMedia.currentTime = target;
+  S.ytPlayer.playVideo();
+  clearTimeout(S.ytPlayCheck);
+  S.ytPlayCheck = setTimeout(() => { if (ytActive() && ytMedia.paused && S.hostState === 'playing') el.start.classList.remove('hidden'); }, 2500);
+}
+
+// Host
+async function loadYouTube(id, resumeAt) {
+  if (S.mode === 'test') stopTestAudio();
+  el.msg.classList.add('hidden');
+  el.player.pause();
+  el.player.removeAttribute('src'); el.player.load();
+  if (S.objectUrl) { URL.revokeObjectURL(S.objectUrl); S.objectUrl = null; }
+  S.file = null; S.link = null; S.resume = null;
+  S.yt = id;
+  S.mode = 'movie';
+  S.title = 'YouTube video';
+  el.drop.classList.add('hidden');
+  el.nowPlaying.textContent = 'YouTube: loading…';
+  S.fileInfo = { id: 'yt|' + id, name: 'YouTube video', size: 0, type: '', yt: id };
+  setVideoTrack(S.canvasTrack);
+  for (const v of openViewers()) if (v.call) { try { v.call.close(); } catch { /* ignore */ } v.call = null; }
+  send(fileInfoMsg());
+  try { await mountYt(id, resumeAt); } catch (e) { toast(e.message, 'error', 8000); leaveYouTube(true); return; }
+  if (S.yt !== id) return;
+  const title = S.ytPlayer.getVideoData && S.ytPlayer.getVideoData().title;
+  if (title) { S.title = title; S.fileInfo.name = title; send(fileInfoMsg()); }
+  el.nowPlaying.textContent = `YouTube: ${S.fileInfo.name}`;
+  sendStatus();
+  addSys('Playing YouTube: everyone watches it on YouTube directly');
+}
+function leaveYouTube(toIdle) {
+  if (!S.yt && !S.ytPlayer) return;
+  S.yt = null;
+  unmountYt();
+  if (toIdle) {
+    S.mode = 'idle'; S.fileInfo = null;
+    el.drop.classList.remove('hidden');
+    el.nowPlaying.textContent = 'No movie loaded';
+    send(fileInfoMsg()); sendStatus();
+  }
+}
+setInterval(() => {
+  if (S.role === 'host' && S.yt && ytActive() && S.mode === 'movie') renderTime(ytMedia.currentTime, ytMedia.duration || 0);
+}, 250);
+
+// Viewer
+async function enterYouTube() {
+  const info = S.fileInfo;
+  if (!info || !info.yt) return;
+  closeMovieCall();
+  el.player.srcObject = null;
+  S.local = { id: info.id, yt: info.yt };
+  send({ t: 'localmode', on: true });
+  renderFilePanel();
+  try { await mountYt(info.yt, viewerTime() || 0); } catch (e) { toast(e.message, 'error', 8000); return; }
+  if (!(S.local && S.local.id === info.id)) { unmountYt(); return; }
+  if (!S.unlocked) el.start.classList.remove('hidden');
+  addSys('The host is playing a YouTube video: watching it on YouTube directly');
 }
 
 /* ================= Movie file: download (original bytes) & watch own copy ================= */
@@ -1833,12 +1991,14 @@ function onFileInfo(m) {
   // Host reloaded and is waiting for the file again: keep everything as it is
   if (m.none && m.resuming && prev && prev.id === m.resuming) { S.hostResuming = true; renderFilePanel(); return; }
   S.hostResuming = false;
-  S.fileInfo = m.none ? null : { id: m.id, name: m.name, size: m.size, type: m.type, link: m.link || null };
+  S.fileInfo = m.none ? null : { id: m.id, name: m.name, size: m.size, type: m.type, link: m.link || null, yt: m.yt || null };
   if (prev && (!S.fileInfo || prev.id !== S.fileInfo.id)) {
     if (S.dl && !S.dl.done) { cancelDownload(); toast('The host changed the movie, so the download stopped.', 'warn'); }
-    if (S.local) exitLocal(S.fileInfo && S.fileInfo.link ? null : 'The host loaded a different movie, so you’re back on the stream.');
+    if (S.local) exitLocal(S.fileInfo && (S.fileInfo.link || S.fileInfo.yt) ? null : 'The host loaded a different movie, so you’re back on the stream.');
   }
-  if (S.fileInfo && S.fileInfo.link && !(S.local && S.local.id === S.fileInfo.id)) enterLink();
+  const fresh = S.fileInfo && !(S.local && S.local.id === S.fileInfo.id);
+  if (fresh && S.fileInfo.link) enterLink();
+  else if (fresh && S.fileInfo.yt) enterYouTube();
   renderFilePanel();
 }
 
@@ -1861,14 +2021,14 @@ function enterLink() {
 function renderFilePanel() {
   if (S.role !== 'viewer') return;
   const info = S.fileInfo;
-  const isLink = !!(info && info.link);
+  const isLink = !!(info && (info.link || info.yt));
   fx.dlBtn.classList.toggle('hidden', isLink);
   fx.localBtn.classList.toggle('hidden', isLink);
   if (isLink) {
-    fx.info.textContent = `Link: ${info.name}`;
+    fx.info.textContent = info.yt ? `YouTube: ${info.name}` : `Link: ${info.name}`;
     fx.prog.classList.add('hidden');
     fx.state.classList.toggle('hidden', !S.local);
-    fx.state.textContent = 'Playing the host’s link directly at full quality, synced to the host.';
+    fx.state.textContent = info.yt ? 'Watching on YouTube, synced to the host.' : 'Playing the host’s link directly at full quality, synced to the host.';
     return;
   }
   const dl = S.dl && S.dl.info && info && S.dl.info.id === info.id ? S.dl : null;
@@ -2054,6 +2214,14 @@ function onLocalError() {
 
 function exitLocal(reason) {
   if (!S.local) return;
+  if (S.local.yt) {
+    unmountYt();
+    S.local = null;
+    send({ t: 'localmode', on: false });
+    if (reason) toast(reason, 'warn', 6000);
+    renderFilePanel();
+    return;
+  }
   const p = el.player;
   p.removeEventListener('error', onLocalError);
   p.pause();
@@ -2068,7 +2236,7 @@ function exitLocal(reason) {
 }
 
 function onSync(m) {
-  const p = el.player;
+  const p = media();
   if (!S.local || m.id !== S.local.id || p.readyState < 1) return;
   const lat = Math.min(S.dataRtt || 100, 1000) / 2000; // one-way delay estimate, seconds
   if (m.paused) {
@@ -2079,12 +2247,18 @@ function onSync(m) {
   }
   const target = m.time + lat;
   if (p.paused) {
+    if (p === ytMedia) { ytWantPlay(target); return; }
     p.currentTime = target + 0.05;
     p.play().catch(() => el.start.classList.remove('hidden'));
     return;
   }
   const drift = p.currentTime - target;
   const a = Math.abs(drift);
+  if (p === ytMedia) {
+    if (a > 1 && Date.now() - (S.ytSeekAt || 0) > 3000) p.currentTime = target + 0.3;
+    S.lastDrift = drift;
+    return;
+  }
   // Far off: jump. Close: nudge speed by 3–6% (pitch is preserved, barely noticeable).
   if (a > 1.5) { p.currentTime = target + 0.1; p.playbackRate = 1; }
   else if (a > 0.5) p.playbackRate = drift > 0 ? 0.94 : 1.06;
@@ -2094,6 +2268,19 @@ function onSync(m) {
 }
 
 function renderLocalStats() {
+  if (S.local && S.local.yt) {
+    el.sType.textContent = 'YouTube';
+    el.sRtt.textContent = S.dataRtt ? Math.round(S.dataRtt) + ' ms' : '—';
+    el.sRate.textContent = 'YouTube';
+    el.sRes.textContent = '—';
+    el.sFps.textContent = '—';
+    el.sLoss.textContent = S.lastDrift != null ? `sync ${Math.round(S.lastDrift * 1000)} ms` : '—';
+    renderRes(null, null);
+    el.badge.className = 'badge good';
+    el.badge.textContent = 'YouTube';
+    el.badge.title = 'Watching on YouTube directly, synced to the host';
+    return;
+  }
   const p = el.player;
   el.sType.textContent = S.local && S.local.link ? 'Direct from link' : 'Your own copy';
   el.sRtt.textContent = S.dataRtt ? Math.round(S.dataRtt) + ' ms' : '—';

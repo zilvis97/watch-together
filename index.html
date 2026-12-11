@@ -43,6 +43,8 @@
   <main class="layout">
     <section id="stage" class="stage">
       <video id="player" playsinline></video>
+      <div id="ytBox" class="yt-box hidden"></div>
+      <div id="ytShield" class="yt-shield hidden"></div>
       <canvas id="pattern" width="1280" height="720" class="hidden"></canvas>
 
       <div id="drop" class="overlay drop host-only">
@@ -84,10 +86,10 @@
           <button id="testBtn" class="btn">Connection test</button>
         </div>
         <form id="linkForm" class="row link-row">
-          <input id="linkInput" type="url" placeholder="…or paste a video link (Dropbox, Google Drive, .mp4)" autocomplete="off">
+          <input id="linkInput" type="url" placeholder="…or paste a link (YouTube, Dropbox, Google Drive, .mp4)" autocomplete="off">
           <button class="btn">Play link</button>
         </form>
-        <p class="muted small">With a link, everyone plays it straight from Dropbox/Drive at full quality. Nothing goes through your upload or the TURN relay.</p>
+        <p class="muted small">With a link, everyone plays it straight from YouTube/Dropbox/Drive at full quality. Nothing goes through your upload or the TURN relay.</p>
         <label class="row quality">Quality
           <select id="qualitySel">
             <option value="high">High (up to 10 Mbps)</option>

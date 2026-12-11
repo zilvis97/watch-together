@@ -23,3 +23,4 @@ Open `http://localhost:3000`, click **Create room**, copy link, open it in a sec
 - **Share a link** instead of a file (Dropbox, Google Drive, any direct .mp4/.webm URL): every viewer plays it straight from that server, synced. No host upload and no TURN traffic.
 - Stream prefers the **VP9** codec (sharper at the same bitrate) when both browsers support it.
 - **Host reload recovery**: the room code is kept, viewers reconnect, a link resumes automatically, and a local file resumes once the host picks it again.
+- **YouTube links**: paste a YouTube URL and everyone watches it in an embedded YouTube player, synced by the host (videos whose owners block embedding won't play).

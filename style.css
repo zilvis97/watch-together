@@ -193,3 +193,6 @@ body.role-host .viewer-only { display: none !important; }
 textarea { resize: vertical; font: 12px ui-monospace, monospace; }
 .ctl.skip { display: inline-flex; align-items: center; justify-content: center; padding: 0; }
 .link-row input { flex: 1; }
+.yt-box { position: absolute; inset: 0; background: #000; }
+.yt-box iframe { width: 100%; height: 100%; border: 0; display: block; }
+.yt-shield { position: absolute; inset: 0; }
