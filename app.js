@@ -712,11 +712,23 @@ function toggleFs() {
   else el.stage.requestFullscreen?.().catch(() => {});
 }
 let ctlTimer;
-el.stage.addEventListener('mousemove', () => {
+// Controls appear on any activity and fade out after 3 s without it
+// (stay while the pointer is on the bar or the time bar is being dragged).
+function showControls() {
   el.stage.classList.add('show-controls');
+  el.stage.classList.remove('idle');
   clearTimeout(ctlTimer);
-  ctlTimer = setTimeout(() => el.stage.classList.remove('show-controls'), 2500);
-});
+  ctlTimer = setTimeout(hideControls, 3000);
+}
+function hideControls() {
+  if (seekDragging || $('#controls').matches(':hover')) { ctlTimer = setTimeout(hideControls, 1000); return; }
+  el.stage.classList.remove('show-controls');
+  el.stage.classList.add('idle');
+  if (document.activeElement && el.stage.contains(document.activeElement)) document.activeElement.blur();
+}
+for (const ev of ['mousemove', 'pointerdown', 'touchstart', 'wheel']) el.stage.addEventListener(ev, showControls, { passive: true });
+document.addEventListener('keydown', (e) => { if (!e.target.closest?.('input[type=text], input[type=url], textarea, dialog')) showControls(); });
+el.stage.addEventListener('mouseleave', () => { clearTimeout(ctlTimer); ctlTimer = setTimeout(hideControls, 600); });
 // Single click = play/pause (anyone), double click = fullscreen. Delay the single
 // click so a double click doesn't also toggle playback twice.
 let clickTimer;

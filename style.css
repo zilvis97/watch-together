@@ -130,7 +130,10 @@ details.panel[open] summary::after { content: " ▾"; }
   padding: 18px 14px 10px; background: linear-gradient(transparent, rgba(0,0,0,.85));
   opacity: 0; transition: opacity .2s; z-index: 5;
 }
-.stage:hover .controls, .stage.show-controls .controls, .controls:focus-within { opacity: 1; }
+.stage.show-controls .controls, .controls:hover { opacity: 1; }
+.controls { pointer-events: none; }
+.stage.show-controls .controls, .controls:hover { pointer-events: auto; }
+.stage.idle { cursor: none; }
 .ctl { background: none; border: 0; color: #fff; font-size: 18px; cursor: pointer; width: 32px; height: 32px; border-radius: 6px; }
 .ctl:hover { background: rgba(255,255,255,.12); }
 .time { font-variant-numeric: tabular-nums; font-size: 12px; color: #ddd; white-space: nowrap; }
@@ -170,7 +173,6 @@ dialog label input, dialog label textarea { display: block; width: 100%; margin-
   .layout { grid-template-columns: 1fr; }
   .stage { aspect-ratio: 16 / 9; }
   .side { border-left: 0; }
-  .controls { opacity: 1; }
   .conn { margin-left: 0; }
 }
 
